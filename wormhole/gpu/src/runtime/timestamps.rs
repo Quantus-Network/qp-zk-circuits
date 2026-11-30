@@ -24,6 +24,7 @@ pub(super) struct TimestampBuffers {
 }
 
 struct PendingTimestamps {
+    submission: Option<wgpu::SubmissionIndex>,
     labels: Vec<&'static str>,
     mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     span: tracing::Span,
@@ -33,6 +34,12 @@ struct PendingTimestamps {
 impl TimestampBuffers {
     pub(super) fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(super) fn pending_submission(&self) -> Option<wgpu::SubmissionIndex> {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.submission.clone())
     }
     pub(super) fn prepare(context: &DeviceContext) -> Result<Option<Self>> {
         if !context.options.timestamps {
@@ -110,7 +117,12 @@ impl TimestampBuffers {
         commands.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, (passes * 16) as u64);
     }
 
-    pub(super) fn map(&mut self, labels: Vec<&'static str>, span: tracing::Span) {
+    pub(super) fn map(
+        &mut self,
+        labels: Vec<&'static str>,
+        span: tracing::Span,
+        submission: Option<wgpu::SubmissionIndex>,
+    ) {
         let (tx, mapped) = std::sync::mpsc::channel();
         self.staging.slice(0..(labels.len() * 16) as u64).map_async(
             wgpu::MapMode::Read,
@@ -119,6 +131,7 @@ impl TimestampBuffers {
             },
         );
         self.pending = Some(PendingTimestamps {
+            submission,
             labels,
             mapped,
             span,
@@ -311,6 +324,7 @@ mod tests {
             let mut workspace = ProofWorkspace::prepare(&context, &[1])?;
             let (sender, mapped) = std::sync::mpsc::channel();
             workspace.timestamps.as_mut().unwrap().pending = Some(PendingTimestamps {
+                submission: None,
                 labels: vec!["test"],
                 mapped,
                 span: tracing::Span::none(),

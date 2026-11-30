@@ -46,6 +46,7 @@ pub struct DeviceContext {
     info: wgpu::AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    submit_lock: Mutex<()>,
     failure: Arc<Mutex<Option<String>>>,
     command_buffers: Option<Arc<MetalCommandBufferPool>>,
     options: DeviceOptions,
@@ -89,9 +90,14 @@ impl<'a> WaitDeadline<'a> {
         error
     }
 
-    fn poll(&self, device: &wgpu::Device, operation: &'static str) -> Result<()> {
+    fn poll(
+        &self,
+        device: &wgpu::Device,
+        submission_index: Option<wgpu::SubmissionIndex>,
+        operation: &'static str,
+    ) -> Result<()> {
         match device.poll(wgpu::PollType::Wait {
-            submission_index: None,
+            submission_index,
             timeout: Some(self.remaining()),
         }) {
             Ok(_) => Ok(()),
@@ -198,6 +204,7 @@ impl DeviceContext {
             info,
             device,
             queue,
+            submit_lock: Mutex::new(()),
             failure,
             command_buffers,
             options,
@@ -221,9 +228,25 @@ impl DeviceContext {
     /// Stop submitting work first. This does not guarantee driver VRAM reclamation.
     pub fn wait_idle(&self, timeout: Duration) -> Result<()> {
         self.check_device()?;
-        WaitDeadline::new(timeout, &self.failure)?
-            .poll(&self.device, "wait for GPU device cleanup")?;
+        WaitDeadline::new(timeout, &self.failure)?.poll(
+            &self.device,
+            None,
+            "wait for GPU device cleanup",
+        )?;
         self.check_device()
+    }
+
+    fn submit_with_callback(
+        &self,
+        commands: wgpu::CommandBuffer,
+        on_done: impl FnOnce() + Send + 'static,
+    ) -> wgpu::SubmissionIndex {
+        // Pair submission and callback registration so concurrent submits cannot
+        // attach this callback to a later submission index.
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let submission = self.queue.submit([commands]);
+        self.queue.on_submitted_work_done(on_done);
+        submission
     }
 
     pub(crate) fn check_device(&self) -> Result<()> {
@@ -346,9 +369,7 @@ impl DeviceContext {
             drop(commands);
             return Err(error);
         }
-        self.queue.submit([commands]);
-        self.queue
-            .on_submitted_work_done(move || drop(command_budget));
+        let submission = self.submit_with_callback(commands, move || drop(command_budget));
         self.check_device()?;
         let (tx, rx) = std::sync::mpsc::channel();
         staging
@@ -356,7 +377,7 @@ impl DeviceContext {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        deadline.poll(&self.device, "wait for field export")?;
+        deadline.poll(&self.device, Some(submission), "wait for field export")?;
         self.check_device()?;
         deadline.receive(&rx, "receive field export completion")??;
         let mapped = staging.slice(..).get_mapped_range();
@@ -716,16 +737,24 @@ fn validate_binding_range(
 }
 
 struct PendingCompletion {
+    submission: Option<wgpu::SubmissionIndex>,
     done: Arc<AtomicBool>,
     callback: std::sync::mpsc::Receiver<()>,
 }
 
 impl PendingCompletion {
     fn wait(&self, deadline: &WaitDeadline<'_>) -> Result<()> {
-        if !self.done.load(Ordering::Acquire) {
-            deadline.receive(&self.callback, "wait for workspace completion callback")?;
+        if self.done.load(Ordering::Acquire) {
+            return Ok(());
         }
-        Ok(())
+        match self.callback.recv_timeout(deadline.remaining()) {
+            Ok(()) => Ok(()),
+            Err(_) if self.done.load(Ordering::Acquire) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(deadline.timed_out("wait for workspace completion callback"))
+            }
+            Err(error) => Err(error).context("wait for workspace completion callback"),
+        }
     }
 }
 
@@ -834,8 +863,8 @@ impl ProofWorkspace {
     }
 
     /// Explicitly wait for reuse after dropping a submission token. This waits
-    /// for the device queue; begin() remains nonblocking. Failures poison the
-    /// workspace and cannot be cleared by a completion callback.
+    /// for this workspace's pending submission; begin() remains nonblocking.
+    /// Failures poison the workspace and cannot be cleared by a completion callback.
     pub fn wait(&mut self, context: &DeviceContext) -> Result<()> {
         let deadline = WaitDeadline::new(context.options.wait_timeout, &context.failure)?;
         ensure!(
@@ -848,13 +877,23 @@ impl ProofWorkspace {
         );
         let wait = HostOperation::new("wait");
         if let Err(error) = context.check_device().and_then(|_| {
-            if matches!(self.completion, Completion::Pending(_))
-                || self
-                    .timestamps
-                    .as_ref()
-                    .is_some_and(TimestampBuffers::has_pending)
-            {
-                deadline.poll(&context.device, "wait for proof workspace")?;
+            let has_pending_timestamps = self
+                .timestamps
+                .as_ref()
+                .is_some_and(TimestampBuffers::has_pending);
+            let needs_completion = matches!(
+                &self.completion,
+                Completion::Pending(pending) if !pending.done.load(Ordering::Acquire)
+            );
+            if needs_completion || has_pending_timestamps {
+                let submission = match &self.completion {
+                    Completion::Pending(pending) => pending.submission.clone(),
+                    _ => self
+                        .timestamps
+                        .as_ref()
+                        .and_then(TimestampBuffers::pending_submission),
+                };
+                deadline.poll(&context.device, submission, "wait for proof workspace")?;
             }
             context.check_device()?;
             if let Completion::Pending(pending) = &self.completion {
@@ -1352,16 +1391,16 @@ impl<'a> ProofEncoder<'a> {
             drop(commands);
             return Err(error);
         }
-        context.queue.submit([commands]);
         let done = Arc::new(AtomicBool::new(false));
         let callback = Arc::clone(&done);
         let (notify, notified) = std::sync::mpsc::channel();
-        context.queue.on_submitted_work_done(move || {
+        let submission = context.submit_with_callback(commands, move || {
             drop(command_budget);
             callback.store(true, Ordering::Release);
             let _ = notify.send(());
         });
         workspace.completion = Completion::Pending(PendingCompletion {
+            submission: Some(submission.clone()),
             done,
             callback: notified,
         });
@@ -1370,7 +1409,7 @@ impl<'a> ProofEncoder<'a> {
                 .timestamps
                 .as_mut()
                 .unwrap()
-                .map(timestamp_labels, parent);
+                .map(timestamp_labels, parent, Some(submission));
         }
         if let Err(error) = context.check_device() {
             workspace.completion = Completion::Poisoned;
@@ -1557,6 +1596,7 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let (_notify, callback) = std::sync::mpsc::channel();
         let mut state = Completion::Pending(PendingCompletion {
+            submission: None,
             done: Arc::clone(&done),
             callback,
         });
@@ -1566,6 +1606,7 @@ mod tests {
         let next = Arc::new(AtomicBool::new(false));
         let (_notify, callback) = std::sync::mpsc::channel();
         state = Completion::Pending(PendingCompletion {
+            submission: None,
             done: next,
             callback,
         });
@@ -1598,6 +1639,7 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let (notify, callback) = std::sync::mpsc::channel();
         let pending = PendingCompletion {
+            submission: None,
             done: Arc::clone(&done),
             callback,
         };
@@ -1618,6 +1660,7 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let (notify, callback) = std::sync::mpsc::channel();
         let pending = PendingCompletion {
+            submission: None,
             done: Arc::clone(&done),
             callback,
         };
@@ -1630,6 +1673,28 @@ mod tests {
         pending.wait(&deadline)?;
         assert!(pending.done.load(Ordering::Acquire));
         complete.join().unwrap();
+        Completion::Pending(pending).reclaim()?;
+        Ok(())
+    }
+
+    #[test]
+    fn completion_wait_accepts_published_flag_without_notification() -> Result<()> {
+        let done = Arc::new(AtomicBool::new(false));
+        let (notify, callback) = std::sync::mpsc::channel();
+        let pending = PendingCompletion {
+            submission: None,
+            done: Arc::clone(&done),
+            callback,
+        };
+        let complete = std::thread::spawn(move || {
+            done.store(true, Ordering::Release);
+            drop(notify);
+        });
+        let failure = Mutex::new(None);
+        let deadline = WaitDeadline::new(Duration::from_secs(30), &failure)?;
+        pending.wait(&deadline)?;
+        complete.join().unwrap();
+        assert!(failure.lock().unwrap().is_none());
         Completion::Pending(pending).reclaim()?;
         Ok(())
     }
