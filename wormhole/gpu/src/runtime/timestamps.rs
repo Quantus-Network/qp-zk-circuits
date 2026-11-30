@@ -24,6 +24,7 @@ pub(super) struct TimestampBuffers {
 }
 
 struct PendingTimestamps {
+    submission: Option<wgpu::SubmissionIndex>,
     labels: Vec<&'static str>,
     mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     span: tracing::Span,
@@ -33,6 +34,12 @@ struct PendingTimestamps {
 impl TimestampBuffers {
     pub(super) fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(super) fn pending_submission(&self) -> Option<wgpu::SubmissionIndex> {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.submission.clone())
     }
     pub(super) fn prepare(context: &DeviceContext) -> Result<Option<Self>> {
         if !context.options.timestamps {
@@ -110,7 +117,12 @@ impl TimestampBuffers {
         commands.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, (passes * 16) as u64);
     }
 
-    pub(super) fn map(&mut self, labels: Vec<&'static str>, span: tracing::Span) {
+    pub(super) fn map(
+        &mut self,
+        labels: Vec<&'static str>,
+        span: tracing::Span,
+        submission: Option<wgpu::SubmissionIndex>,
+    ) {
         let (tx, mapped) = std::sync::mpsc::channel();
         self.staging.slice(0..(labels.len() * 16) as u64).map_async(
             wgpu::MapMode::Read,
@@ -119,6 +131,7 @@ impl TimestampBuffers {
             },
         );
         self.pending = Some(PendingTimestamps {
+            submission,
             labels,
             mapped,
             span,
@@ -126,15 +139,27 @@ impl TimestampBuffers {
         });
     }
 
-    pub(super) fn collect(&mut self, context: &DeviceContext) -> Result<()> {
+    /// Returns false while a nonblocking collection is pending.
+    pub(super) fn collect(
+        &mut self,
+        context: &DeviceContext,
+        deadline: Option<&WaitDeadline<'_>>,
+    ) -> Result<bool> {
         let Some(pending) = self.pending.as_ref() else {
-            return Ok(());
+            return Ok(true);
         };
-        pending
-            .mapped
-            .try_recv()
-            .context("timestamp export is pending; wait for the workspace")??;
+        let result = if let Some(deadline) = deadline {
+            // GPU polling can deliver map callbacks on a different thread.
+            deadline.receive(&pending.mapped, "wait for timestamp export callback")
+        } else {
+            match pending.mapped.try_recv() {
+                Ok(result) => Ok(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(error) => Err(error).context("receive timestamp export callback"),
+            }
+        };
         let pending = self.pending.take().unwrap();
+        result?.context("map timestamp export")?;
         let _operation = crate::profiling::HostOperation::new("timestamp_collection");
         let mapped = self
             .staging
@@ -166,7 +191,7 @@ impl TimestampBuffers {
         });
         drop(mapped);
         self.staging.unmap();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -244,6 +269,7 @@ mod tests {
         let context = pollster::block_on(DeviceContext::with_options(DeviceOptions {
             timestamps: true,
             timestamp_dispatch_capacity: 1,
+            ..Default::default()
         }))?;
         let rows = 1 << 20;
         let kernels = Arc::new(ArithmeticKernels::prepare(&context)?);
@@ -292,6 +318,35 @@ mod tests {
             .filter_map(|(ns, _)| *ns)
             .all(|ns| ns >= 0.0 && ns.is_finite()));
         assert!(samples.iter().any(|(ns, _)| ns.is_some_and(|ns| ns > 0.0)));
+        drop(samples);
+
+        for wait in [false, true] {
+            let mut workspace = ProofWorkspace::prepare(&context, &[1])?;
+            let (sender, mapped) = std::sync::mpsc::channel();
+            workspace.timestamps.as_mut().unwrap().pending = Some(PendingTimestamps {
+                submission: None,
+                labels: vec!["test"],
+                mapped,
+                span: tracing::Span::none(),
+                dispatcher: tracing::dispatcher::get_default(Clone::clone),
+            });
+            assert!(workspace.begin(&context).is_err());
+            assert!(workspace.timestamps.as_ref().unwrap().has_pending());
+            assert!(matches!(workspace.completion, Completion::Ready));
+
+            sender.send(Err(wgpu::BufferAsyncError))?;
+            let error = if wait {
+                workspace.wait(&context).unwrap_err()
+            } else {
+                workspace.begin(&context).map(drop).unwrap_err()
+            };
+            assert_eq!(error.to_string(), "map timestamp export");
+            assert!(!workspace.timestamps.as_ref().unwrap().has_pending());
+            assert!(matches!(workspace.completion, Completion::Poisoned));
+            assert!(workspace.begin(&context).is_err());
+            assert!(workspace.wait(&context).is_err());
+            context.check_device()?;
+        }
         Ok(())
     }
 }
