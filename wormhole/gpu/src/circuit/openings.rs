@@ -189,6 +189,10 @@ impl PreparedOpenings {
         kernels: Arc<ExtensionKernels>,
     ) -> Result<Self> {
         let description = layout.openings;
+        ensure!(
+            description.all() > description.next,
+            "zeta opening count must exceed next-row count"
+        );
         let limit = context
             .limits()
             .max_buffer_size
