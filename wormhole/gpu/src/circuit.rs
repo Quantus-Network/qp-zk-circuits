@@ -98,21 +98,17 @@ impl CircuitLayout {
     ) -> Result<Self> {
         let common = &circuit.common;
         ensure!(
-            common.quotient_degree_factor > 0,
+            common.quotient_degree_factor() > 0,
             "quotient degree factor is zero"
         );
-        common.check_valid().map_err(anyhow::Error::msg)?;
+        common.config.check_valid().map_err(anyhow::Error::msg)?;
         ensure!(
             !common.config.zero_knowledge,
             "GPU wire blinding is not implemented"
         );
         ensure!(
-            common.num_lookup_polys == 0 && common.luts.is_empty(),
-            "GPU lookup witnesses are not implemented"
-        );
-        ensure!(
-            common.public_initial_degree_bits() == common.degree_bits(),
-            "GPU degree lifting is not implemented"
+            common.fri_params.degree_bits == common.degree_bits(),
+            "FRI degree bits do not match circuit degree bits"
         );
         ensure!(
             options.max_columns_per_batch > 0
@@ -125,7 +121,7 @@ impl CircuitLayout {
         let (lde_rows, quotient_rows, quotient_step) = evaluation_domains(
             degree,
             common.config.fri_config.rate_bits,
-            common.quotient_degree_factor,
+            common.quotient_degree_factor(),
         )?;
         let width = common.config.num_wires;
         let representatives = &circuit.prover_only.representative_map;
@@ -700,8 +696,7 @@ impl WireBuffers<'_, '_> {
         let dense_values = match partition.dense_values_and_assignment_flags() {
             Ok((values, assigned_flags)) => {
                 ensure!(
-                    values.len() == num_targets
-                        && assigned_flags.len() == num_targets,
+                    values.len() == num_targets && assigned_flags.len() == num_targets,
                     "partition witness does not match prepared circuit"
                 );
                 Some(

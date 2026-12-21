@@ -416,20 +416,6 @@ pub fn ensure_proof_shape_matches_targets(
         slot,
         "openings.quotient_polys",
     )?;
-    ensure_len_matches(
-        o.lookup_zs.len(),
-        ot.lookup_zs.len(),
-        label,
-        slot,
-        "openings.lookup_zs",
-    )?;
-    ensure_len_matches(
-        o.lookup_zs_next.len(),
-        ot.next_lookup_zs.len(),
-        label,
-        slot,
-        "openings.lookup_zs_next",
-    )?;
 
     let f = &p.opening_proof;
     let ft = &t.opening_proof;

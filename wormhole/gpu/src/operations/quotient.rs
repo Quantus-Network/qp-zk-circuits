@@ -404,7 +404,6 @@ fn check_program_against_cpu(
                 selector,
                 selectors.groups[selector].clone(),
                 selectors.num_selectors(),
-                0,
             );
             for (slot, &output) in exported.outputs.iter().enumerate() {
                 let want = expected.get(slot).copied().unwrap_or(F::ZERO);

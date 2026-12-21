@@ -175,7 +175,7 @@ fn quotient_matches_cpu_gates_and_permutation_equations_on_arbitrary_rows() -> R
         let scalar_buffer = workspace.buffer(1)?;
         let weights = workspace.buffer(2)?;
         let output = workspace.buffer(3)?;
-        let bits = common.quotient_degree_factor.next_power_of_two().ilog2() as usize;
+        let bits = common.quotient_degree_factor().next_power_of_two().ilog2() as usize;
         let z = ZeroPolyOnCoset::<F>::try_new(common.degree_bits(), bits)?;
         let root = F::primitive_root_of_unity(common.degree_bits() + bits);
         for seed in [7, 123] {
@@ -212,7 +212,6 @@ fn quotient_matches_cpu_gates_and_permutation_equations_on_arbitrary_rows() -> R
                     selector,
                     common.selectors_info.groups[selector].clone(),
                     common.selectors_info.num_selectors(),
-                    common.num_lookup_selectors,
                 );
                 for (sum, term) in gate_terms.iter_mut().zip(terms) {
                     *sum += term;

@@ -6,10 +6,10 @@
 //! all-dummy batches before this helper runs.
 
 use anyhow::{bail, Result};
-#[cfg(feature = "gpu")]
-use plonky2::{field::types::Field, iop::target::Target};
 use plonky2::iop::witness::WitnessWrite;
 use plonky2::plonk::proof::ProofWithPublicInputs;
+#[cfg(feature = "gpu")]
+use plonky2::{field::types::Field, iop::target::Target};
 
 use zk_circuits_common::circuit::{C, D, F};
 use zk_circuits_common::utils::Digest;

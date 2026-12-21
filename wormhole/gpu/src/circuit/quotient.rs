@@ -188,7 +188,7 @@ impl PreparedQuotient {
             layout,
             options,
             poseidon,
-            c * common.quotient_degree_factor,
+            c * common.quotient_degree_factor(),
             false,
         )?;
         let tail = PreparedKernel::prepare_entry(
@@ -226,7 +226,7 @@ impl PreparedQuotient {
             tail_params,
             chunk_rows,
             challenges: c,
-            factor: common.quotient_degree_factor,
+            factor: common.quotient_degree_factor(),
         })
     }
 }

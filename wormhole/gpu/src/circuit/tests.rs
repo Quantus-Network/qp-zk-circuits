@@ -130,28 +130,18 @@ fn preparation_rejects_unsupported_and_mismatched_circuit_data_without_gpu() {
         "GPU wire blinding is not implemented",
     );
     circuit.common.config.zero_knowledge = false;
-    circuit.common.num_lookup_polys = 1;
-    rejected(
-        &circuit,
-        options,
-        limit,
-        "GPU lookup witnesses are not implemented",
-    );
-    circuit.common.num_lookup_polys = 0;
-    circuit.common.public_initial_degree_bits += 1;
     circuit.common.fri_params.degree_bits += 1;
     rejected(
         &circuit,
         options,
         limit,
-        "GPU degree lifting is not implemented",
+        "FRI degree bits do not match circuit degree bits",
     );
-    circuit.common.public_initial_degree_bits -= 1;
     circuit.common.fri_params.degree_bits -= 1;
-    let factor = circuit.common.quotient_degree_factor;
-    circuit.common.quotient_degree_factor = 0;
+    let factor = circuit.common.config.max_quotient_degree_factor;
+    circuit.common.config.max_quotient_degree_factor = 0;
     rejected(&circuit, options, limit, "quotient degree factor is zero");
-    circuit.common.quotient_degree_factor = factor;
+    circuit.common.config.max_quotient_degree_factor = factor;
     let saved_map = circuit.prover_only.representative_map.clone();
     circuit
         .prover_only

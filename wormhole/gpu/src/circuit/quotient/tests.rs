@@ -134,7 +134,7 @@ fn cpu_quotient_values(
     alphas: &[F],
 ) -> Vec<F> {
     let common = &circuit.common;
-    let qrows = common.degree() * common.quotient_degree_factor.next_power_of_two();
+    let qrows = common.degree() * common.quotient_degree_factor().next_power_of_two();
     let step = common.lde_size() / qrows;
     let c = betas.len();
     let constants = &circuit.prover_only.constants_sigmas_commitment;
@@ -161,7 +161,6 @@ fn cpu_quotient_values(
                 selector,
                 common.selectors_info.groups[selector].clone(),
                 common.selectors_info.num_selectors(),
-                0,
             )) {
                 *sum += term;
             }
@@ -237,7 +236,7 @@ fn resident_proving_stages_match_cpu_and_generate_verifiable_proofs() -> Result<
         }
         let circuit = builder.build::<C>();
         let common = &circuit.common;
-        assert_eq!(common.quotient_degree_factor, factor);
+        assert_eq!(common.quotient_degree_factor(), factor);
         let prepared = PreparedCircuit::prepare(
             &context,
             &circuit,

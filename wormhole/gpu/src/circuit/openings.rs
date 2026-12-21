@@ -35,8 +35,7 @@ pub(crate) fn verifier_fri_instance(
 ) -> FriInstanceInfo<F, 2> {
     let num_preprocessed = common.sigmas_range().end;
     let num_zs_partial_products = common.config.num_challenges * (1 + common.num_partial_products);
-    let num_lookup = common.config.num_challenges * common.num_lookup_polys;
-    let num_quotient = common.config.num_challenges * common.quotient_degree_factor;
+    let num_quotient = common.config.num_challenges * common.quotient_degree_factor();
     let oracles = vec![
         FriOracleInfo {
             num_polys: num_preprocessed,
@@ -47,7 +46,7 @@ pub(crate) fn verifier_fri_instance(
             blinding: PlonkOracle::WIRES.blinding,
         },
         FriOracleInfo {
-            num_polys: num_zs_partial_products + num_lookup,
+            num_polys: num_zs_partial_products,
             blinding: PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
         },
         FriOracleInfo {
@@ -70,17 +69,8 @@ pub(crate) fn verifier_fri_instance(
             0..num_zs_partial_products,
         ))
         .chain(openings(PlonkOracle::QUOTIENT, 0..num_quotient))
-        .chain(openings(
-            PlonkOracle::ZS_PARTIAL_PRODUCTS,
-            num_zs_partial_products..num_zs_partial_products + num_lookup,
-        ))
         .collect();
-    let next = openings(PlonkOracle::ZS_PARTIAL_PRODUCTS, common.zs_range())
-        .chain(openings(
-            PlonkOracle::ZS_PARTIAL_PRODUCTS,
-            num_zs_partial_products..num_zs_partial_products + num_lookup,
-        ))
-        .collect();
+    let next = openings(PlonkOracle::ZS_PARTIAL_PRODUCTS, common.zs_range()).collect();
     let g = E::primitive_root_of_unity(common.degree_bits());
     FriInstanceInfo {
         oracles,
@@ -110,7 +100,7 @@ impl OpeningLayout {
             common.num_constants + common.config.num_routed_wires,
             common.config.num_wires,
             common.config.num_challenges * (common.num_partial_products + 1),
-            common.config.num_challenges * common.quotient_degree_factor,
+            common.config.num_challenges * common.quotient_degree_factor(),
         ];
         ensure!(
             instance.oracles.len() == 4
@@ -603,8 +593,6 @@ impl ResidentOpeningSet<'_> {
                 .to_vec(),
             quotient_polys: values[fixed + wires + products..layout.all()].to_vec(),
             plonk_zs_next: values[layout.all()..].to_vec(),
-            lookup_zs: Vec::new(),
-            lookup_zs_next: Vec::new(),
         })
     }
 }
