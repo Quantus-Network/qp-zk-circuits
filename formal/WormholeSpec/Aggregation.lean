@@ -14,12 +14,14 @@
       segment and the exit-slot total:
       `sum(amounts) · 10000 ≤ sum(real inputs) · (10000 − fee_bps)`;
     * dummy-nullifier replacement `DNull(u) = H(H(u))`, emitted in slot order;
-    * pairwise distinctness of the *real* slots' nullifiers
-      (`realNullifiersDistinct`): the anti-replay constraint. One leaf proof
-      replayed into `k` slots would count its burn `k` times in the fee sum
-      against a single on-chain nullifier; the circuit makes such a batch
-      unprovable, and `RPrivateBatch_settles_distinct_spends` is the theorem
-      that constraint exists for;
+    * pairwise distinctness of *all* emitted nullifiers (`emittedNullifiersDistinct`):
+      every emitted nullifier — real and dummy alike — is distinct across slots.
+      This prevents both intra-segment replay of a real leaf proof (which would
+      count its burn `k` times in the fee sum against one on-chain nullifier;
+      `RPrivateBatch_settles_distinct_spends` derives real-nullifier distinctness
+      from this) and intra-segment dummy/dummy or dummy/real collisions (the live
+      pallet persists non-zero dummy-leaf nullifiers, so any intra-segment
+      duplicate causes the whole segment to be rejected on-chain);
     * the slot-count header `numExitSlots = M` (a circuit constant equal to the
       length of the exit region).
 
@@ -155,11 +157,19 @@ def nullifiersReplaced (ro : RandomOracle) :
       nullifiersReplaced ro ps us ns
   | _,       _,       _       => False
 
+/-- **Emitted-nullifier uniqueness.** Every emitted nullifier in `out.nullifiers` —
+    real and dummy alike — is pairwise distinct. Mirrors the circuit's pairwise loop
+    over `i < j`: `digest_eq(emitted_i, emitted_j) = 0`. Constraining all emitted
+    nullifiers prevents both intra-segment replay of real leaves and dummy/dummy or
+    dummy/real collisions (the live pallet persists non-zero dummy-leaf nullifiers,
+    so any duplicate within a segment causes the whole segment to be rejected
+    on-chain). -/
+def emittedNullifiersDistinct (out : PrivateBatchOutput) : Prop :=
+  out.nullifiers.Nodup
+
 /-- **Real-nullifier uniqueness (anti-replay).** No two *real* slots carry the same
-    nullifier. Mirrors the circuit's pairwise loop over `i < j`:
-    `and(and(is_real_i, is_real_j), digest_eq(null_i, null_j)) = 0`. Stated as
-    `List.Pairwise` so that slot order is exactly the circuit's slot order; dummy
-    slots are exempt (their nullifiers are replaced by `DNull(u)` and never settle). -/
+    nullifier. Implied by `emittedNullifiersDistinct` together with
+    `nullifiersReplaced` (`nullifiersReplaced_nodup_imp_realNullifiersDistinct`). -/
 def realNullifiersDistinct (leaves : List LeafPublic) : Prop :=
   leaves.Pairwise fun p q =>
     ¬ isDummyPrivateBatch p → ¬ isDummyPrivateBatch q → p.nullifier ≠ q.nullifier
@@ -193,8 +203,8 @@ def RPrivateBatch (ro : RandomOracle) (leaves : List LeafPublic) (us : List (Lis
   -- Each exit amount is a 32-bit witness (`range_check(slot.amount, 32)`).
   (∀ s ∈ out.exitSlots, inRange 32 s.amount) ∧
   privateBatchFeeOk leaves out ∧
-  -- Anti-replay: real slots spend pairwise-distinct nullifiers.
-  realNullifiersDistinct leaves ∧
+  -- Uniqueness: all emitted nullifiers (real and dummy) are pairwise distinct.
+  emittedNullifiersDistinct out ∧
   -- Slot-count header (`num_exit_slots_t = constant(num_exit_slots)`).
   out.numExitSlots = out.exitSlots.length
 
@@ -260,6 +270,43 @@ theorem RPrivateBatch_real_nullifier_mem {ro : RandomOracle} {leaves : List Leaf
     {us : List (List Felt)} {out : PrivateBatchOutput} (h : RPrivateBatch ro leaves us out) :
     ∀ p ∈ leaves, ¬ isDummyPrivateBatch p → p.nullifier ∈ out.nullifiers :=
   nullifiersReplaced_real_mem ro leaves us out.nullifiers h.2.2.1
+
+/-- Emitted-nullifier uniqueness implies real-nullifier uniqueness: every real
+    slot forwards its leaf nullifier verbatim into `ns`, so pairwise distinctness
+    of `ns` precludes any two real slots sharing a nullifier. -/
+theorem nullifiersReplaced_nodup_imp_realNullifiersDistinct (ro : RandomOracle) :
+    ∀ (leaves : List LeafPublic) (us : List (List Felt)) (ns : List Digest),
+      nullifiersReplaced ro leaves us ns →
+      ns.Nodup →
+      realNullifiersDistinct leaves
+  | [], [], [], _, _ => List.Pairwise.nil
+  | p :: ps, u :: us, n :: ns, ⟨hn, hrest⟩, hnodup => by
+      cases hnodup with
+      | cons hhead htail =>
+        refine List.Pairwise.cons ?_
+          (nullifiersReplaced_nodup_imp_realNullifiersDistinct ro ps us ns hrest htail)
+        intro q hq hreal_p hreal_q
+        have hq_mem : q.nullifier ∈ ns :=
+          nullifiersReplaced_real_mem ro ps us ns hrest q hq hreal_q
+        rw [hn, if_neg hreal_p] at hhead
+        exact hhead q.nullifier hq_mem
+  | [], _ :: _, _, h, _ => nomatch h
+  | [], _, _ :: _, h, _ => nomatch h
+  | _ :: _, [], _, h, _ => nomatch h
+  | _ :: _, _ :: _, [], h, _ => nomatch h
+
+/-- Every emitted nullifier (real and dummy) in a valid private batch is distinct. -/
+theorem RPrivateBatch_nullifiers_nodup {ro : RandomOracle} {leaves : List LeafPublic}
+    {us : List (List Felt)} {out : PrivateBatchOutput} (h : RPrivateBatch ro leaves us out) :
+    out.nullifiers.Nodup :=
+  h.2.2.2.2.2.2.1
+
+/-- Real-nullifier uniqueness follows from emitted-nullifier uniqueness. -/
+theorem RPrivateBatch_realNullifiersDistinct {ro : RandomOracle} {leaves : List LeafPublic}
+    {us : List (List Felt)} {out : PrivateBatchOutput} (h : RPrivateBatch ro leaves us out) :
+    realNullifiersDistinct leaves :=
+  nullifiersReplaced_nodup_imp_realNullifiersDistinct ro leaves us out.nullifiers
+    h.2.2.1 h.2.2.2.2.2.2.1
 
 /-- The masked input total is the raw input total of the real children alone. -/
 theorem maskedInputTotal_eq_rawInputTotal_realLeaves (leaves : List LeafPublic) :
@@ -338,7 +385,7 @@ theorem RPrivateBatch_settles_distinct_spends {ro : RandomOracle} {leaves : List
     {us : List (List Felt)} {out : PrivateBatchOutput} (h : RPrivateBatch ro leaves us out) :
     outputExitTotal out ≤ rawInputTotal (realLeaves leaves) ∧ (realNullifiers leaves).Nodup :=
   ⟨(maskedInputTotal_eq_rawInputTotal_realLeaves leaves) ▸ RPrivateBatch_settlement_le_input h,
-    realNullifiersDistinct_nodup h.2.2.2.2.2.2.1⟩
+    realNullifiersDistinct_nodup (RPrivateBatch_realNullifiersDistinct h)⟩
 
 /-- A per-input bound `M` lifts to a linear bound on the raw input total. -/
 theorem rawInputTotal_le_linear {leaves : List LeafPublic} {M : Felt}

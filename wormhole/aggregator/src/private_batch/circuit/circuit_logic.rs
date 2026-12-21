@@ -22,22 +22,24 @@
 //!
 //! This circuit forwards one nullifier per leaf slot into the aggregated public
 //! inputs (dummy slots get the hash of a fresh random preimage instead, so
-//! padding never produces on-chain nullifier collisions and stays
-//! indistinguishable from real slots). Leaf slots are private to the batch
-//! proof and the prover shuffles them before proving, so the emitted order
-//! carries no information about which slots are real or which exit slot a
-//! burn funds.
+//! honest padding stays indistinguishable from real slots and avoids
+//! cross-batch collisions). Leaf slots are private to the batch proof and the
+//! prover shuffles them before proving, so the emitted order carries no
+//! information about which slots are real or which exit slot a burn funds.
 //!
-//! Real nullifiers are constrained to be pairwise DISTINCT across slots (dummy
-//! slots exempt). Replaying one leaf proof into several slots would otherwise
-//! count its `input_amount` several times in the fee check while the chain,
-//! keying its persistent settled-nullifier set, marks the one shared nullifier
-//! spent only once — minting value backed by a single spend. The uniqueness
-//! constraint makes such a batch unprovable, so the circuit is a first line of
-//! defense; the wormhole pallet's persistent settled-nullifier set remains the
-//! cross-batch double-spend boundary and also rejects intra-segment duplicates
-//! as defense in depth. See "Nullifiers and Double-Spend Prevention" in
-//! `wormhole/README.md`.
+//! All emitted nullifiers (real and dummy alike) are constrained to be pairwise
+//! DISTINCT across slots. For real slots, replaying one leaf proof into several
+//! slots would otherwise count its `input_amount` several times in the fee
+//! check while the chain marks the one shared nullifier spent only once —
+//! minting value backed by a single spend. For dummy slots, preimages are
+//! prover-chosen witnesses and the live pallet still persists non-zero
+//! dummy-leaf nullifiers, so an intra-segment dummy/dummy or dummy/real
+//! collision would cause the pallet to reject the whole segment and waste
+//! aggregator work. The uniqueness constraint makes any intra-segment duplicate
+//! unprovable, so the circuit is a first line of defense; the wormhole pallet's
+//! persistent settled-nullifier set remains the cross-batch double-spend
+//! boundary and also rejects intra-segment duplicates as defense in depth. See
+//! "Nullifiers and Double-Spend Prevention" in `wormhole/README.md`.
 
 use anyhow::{ensure, Result};
 use plonky2::{
@@ -364,48 +366,41 @@ pub(crate) fn build_private_batch_constraints(
     }
 
     // =========================================================================
-    // Real-nullifier uniqueness (anti-replay within the batch)
-    // =========================================================================
-    //
-    // A legitimate private batch spends each leaf exactly once, so every real
-    // slot carries a distinct nullifier. Two real slots sharing a nullifier can
-    // only be the SAME leaf proof replayed across multiple slots. Left
-    // unconstrained, the fee check above would count that leaf's input N
-    // times while the chain marks the one shared nullifier spent exactly once
-    // — minting value backed by a single spend. Enforce pairwise distinctness
-    // of real nullifiers here so such a batch is unprovable in the first place.
-    //
-    // Dummy slots are exempt: their nullifiers are replaced below with hashes
-    // of fresh random preimages and never settle on-chain, so a (vanishingly
-    // unlikely) dummy/dummy or dummy/real value match is harmless.
-    let real_nullifiers: Vec<[Target; 4]> = (0..n_leaf)
-        .map(|i| limbs4_at_offset::<LEAF_PI_LEN, NULLIFIER_START>(leaf_pi_targets[i], 0))
-        .collect();
-    for i in 0..n_leaf {
-        let is_real_i = builder.not(is_dummy_flags[i]);
-        for j in (i + 1)..n_leaf {
-            let is_real_j = builder.not(is_dummy_flags[j]);
-            let both_real = builder.and(is_real_i, is_real_j);
-            let nullifiers_equal = bytes_digest_eq(builder, real_nullifiers[i], real_nullifiers[j]);
-            // collision = both_real AND nullifiers_equal must be false.
-            let collision = builder.and(both_real, nullifiers_equal);
-            builder.connect(collision.target, zero);
-        }
-    }
-
-    // =========================================================================
     // Nullifiers (replace dummies with hashes of provided random preimages)
     // =========================================================================
 
+    let mut emitted_nullifiers: Vec<[Target; 4]> = Vec::with_capacity(n_leaf);
     for i in 0..n_leaf {
-        let real_null_i = real_nullifiers[i];
+        let real_null_i = limbs4_at_offset::<LEAF_PI_LEN, NULLIFIER_START>(leaf_pi_targets[i], 0);
         let dummy_null_i =
             hash_dummy_nullifier_pre_image(builder, targets.dummy_nullifier_pre_images[i]);
         let is_dummy_i = is_dummy_flags[i];
 
         // selected = is_dummy ? hash(dummy_nullifier_pre_image[i]) : real_nullifier[i]
-        for j in 0..4 {
-            output_pis.push(builder.select(is_dummy_i, dummy_null_i[j], real_null_i[j]));
+        let emitted_i: [Target; 4] =
+            core::array::from_fn(|j| builder.select(is_dummy_i, dummy_null_i[j], real_null_i[j]));
+        output_pis.extend_from_slice(&emitted_i);
+        emitted_nullifiers.push(emitted_i);
+    }
+
+    // =========================================================================
+    // Emitted-nullifier uniqueness (anti-replay and dummy-collision prevention)
+    // =========================================================================
+    //
+    // Every emitted nullifier — real and dummy alike — must be pairwise
+    // distinct. For real slots, two equal nullifiers can only be the SAME leaf
+    // proof replayed across multiple slots, which would otherwise count that
+    // leaf's input N times in the fee check against one on-chain nullifier. For
+    // dummy slots, preimages are prover-chosen witnesses and the live pallet
+    // persists non-zero dummy-leaf nullifiers, so an intra-segment dummy/dummy
+    // or dummy/real collision would cause the pallet to reject the whole
+    // segment and waste aggregator work. Constraining all emitted nullifiers
+    // makes both replay and dummy collisions unprovable.
+    for i in 0..n_leaf {
+        for j in (i + 1)..n_leaf {
+            let nullifiers_equal =
+                bytes_digest_eq(builder, emitted_nullifiers[i], emitted_nullifiers[j]);
+            builder.connect(nullifiers_equal.target, zero);
         }
     }
 

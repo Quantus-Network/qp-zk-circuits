@@ -109,9 +109,9 @@ structure PrivateBatchCircuit (ro : RandomOracle) (leaves : List LeafPublic)
   metaOk : metadataConsistent leaves out
   /-- The header is taken from the first non-dummy child (first-real scan result). -/
   ref : referenceFromFirstReal leaves out
-  /-- Real slots carry pairwise-distinct nullifiers (the satisfied form of the
-      `and(both_real, digest_eq) = 0` loop over `i < j`). -/
-  nullsDistinct : realNullifiersDistinct leaves
+  /-- All emitted nullifiers (real and dummy) are pairwise distinct (the satisfied form
+      of the `digest_eq(emitted_i, emitted_j) = 0` loop over `i < j`). -/
+  nullsDistinct : emittedNullifiersDistinct out
   /-- The slot-count header is the constant `num_exit_slots`, the exit region's length. -/
   numSlots : out.numExitSlots = out.exitSlots.length
 
