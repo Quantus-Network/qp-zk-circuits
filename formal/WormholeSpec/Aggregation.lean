@@ -279,7 +279,7 @@ theorem nullifiersReplaced_nodup_imp_realNullifiersDistinct (ro : RandomOracle) 
       nullifiersReplaced ro leaves us ns →
       ns.Nodup →
       realNullifiersDistinct leaves
-  | [], [], [], _, _ => List.Pairwise.nil
+  | [], _, _, _, _ => List.Pairwise.nil
   | p :: ps, u :: us, n :: ns, ⟨hn, hrest⟩, hnodup => by
       cases hnodup with
       | cons hhead htail =>
@@ -290,8 +290,6 @@ theorem nullifiersReplaced_nodup_imp_realNullifiersDistinct (ro : RandomOracle) 
           nullifiersReplaced_real_mem ro ps us ns hrest q hq hreal_q
         rw [hn, if_neg hreal_p] at hhead
         exact hhead q.nullifier hq_mem
-  | [], _ :: _, _, h, _ => nomatch h
-  | [], _, _ :: _, h, _ => nomatch h
   | _ :: _, [], _, h, _ => nomatch h
   | _ :: _, _ :: _, [], h, _ => nomatch h
 
