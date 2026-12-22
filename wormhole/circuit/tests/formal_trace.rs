@@ -63,20 +63,29 @@ fn leaf_circuit_trace_is_current() {
             hash(&targets.unspendable_account.account_id),
         ),
         ("root_hash".into(), hash(&targets.zk_merkle_proof.root_hash)),
-        ("depth".into(), vec![targets.zk_merkle_proof.depth]),
         (
-            "positions".into(),
-            targets.zk_merkle_proof.positions.clone(),
+            "active".into(),
+            targets
+                .zk_merkle_proof
+                .active
+                .iter()
+                .map(|b| b.target)
+                .collect(),
         ),
         (
-            "is_not_dummy".into(),
-            vec![targets.zk_merkle_proof.is_not_dummy.target],
+            "pos_bits".into(),
+            targets
+                .zk_merkle_proof
+                .pos_bits
+                .iter()
+                .flat_map(|bits| bits.iter().map(|b| b.target))
+                .collect(),
         ),
     ];
-    for (level, siblings) in targets.zk_merkle_proof.siblings.iter().enumerate() {
+    for (level, children) in targets.zk_merkle_proof.children.iter().enumerate() {
         named.push((
-            format!("siblings_{level}"),
-            siblings.iter().flat_map(hash).collect(),
+            format!("children_{level}"),
+            children.iter().flat_map(hash).collect(),
         ));
     }
     let header = &targets.block_header.header;

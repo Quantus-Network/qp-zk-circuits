@@ -232,9 +232,9 @@ production shape): up to 43 inner proofs fit `2^18`, 86 fit `2^19`, 173 fit `2^2
 
 Three terms bound a layer's soundness, and `zk_circuits_common::circuit::soundness_bits` computes the least of them. The
 conjectured FRI bound is `num_query_rounds * rate_bits + proof_of_work_bits`, 128 at every layer. The permutation argument's
-challenges are base-field elements and give `num_challenges * (64 - log2(rows * routed wires))`: three challenges are 150 bits on
-the leaf (2^8 rows), 129 on the private batch (2^15) and 114 on the public batch (2^19). The quotient identity is checked at one
-point of the quadratic extension, which no config changes: `128 - log2(9 * rows)`, rounded down to 116, 109 and 105 bits. The error
+challenges are base-field elements and give `num_challenges * (64 - log2(rows * routed wires))`: three challenges are 153 bits on
+the leaf (2^7 rows), 129 on the private batch (2^15) and 114 on the public batch (2^19). The quotient identity is checked at one
+point of the quadratic extension, which no config changes: `128 - log2(9 * rows)`, rounded down to 117, 109 and 105 bits. The error
 is the sum of the three, so raising the two configurable terms past the third buys under two bits; tests pin that each stays at or
 above it at the production degrees (a fourth public-batch challenge would reach 152 for 0.9 GB more of GPU buffers and no change in
 the total).

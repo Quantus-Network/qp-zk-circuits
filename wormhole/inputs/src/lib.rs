@@ -48,7 +48,7 @@ pub const MIN_LEAF_SECURITY_BITS: usize = 128;
 ///
 /// Shared by the circuit side (`zk_circuits_common::circuit::wormhole_leaf_circuit_config`)
 /// and the `no_std` verifier, which cannot depend on the circuit crates. The
-/// leaf is a 2^8-degree circuit, so its blowup is cheap for the prover, while
+/// leaf is a 2^7-degree circuit, so its blowup is cheap for the prover, while
 /// every query it saves removes ~75 gates from each recursive verification in
 /// the private batch. Leaves are proven client-side, so the rate is a
 /// compromise: each extra rate bit doubles the leaf prover's LDE and each bit

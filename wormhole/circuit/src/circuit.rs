@@ -152,8 +152,9 @@ pub mod circuit_logic {
             UnspendableAccount::constraints(&targets.unspendable_account, &mut builder);
             profiler.checkpoint("UnspendableAccount::circuit", builder.num_gates());
 
-            ZkMerkleProofData::constraints(&targets.zk_merkle_proof, &mut builder);
-            profiler.checkpoint("ZkMerkleProofData::circuit", builder.num_gates());
+            let computed_merkle_root =
+                ZkMerkleProofData::compute_root(&targets.zk_merkle_proof, &mut builder);
+            profiler.checkpoint("ZkMerkleProofData::compute_root", builder.num_gates());
 
             BlockHeader::circuit_without_hash_binding(&targets.block_header, &mut builder);
             profiler.checkpoint(
@@ -162,7 +163,7 @@ pub mod circuit_logic {
             );
 
             // Ensure that shared inputs to each fragment are the same.
-            connect_shared_targets(&targets, &mut builder);
+            connect_shared_targets(&targets, computed_merkle_root, &mut builder);
             profiler.checkpoint("connect_shared_targets", builder.num_gates());
 
             profiler.print_summary();
@@ -217,25 +218,31 @@ pub mod circuit_logic {
     /// circuit emits them. Generic over the builder so the formal constraint exporter can
     /// record it (`formal/traces/leaf_circuit.json`).
     ///
-    /// Nullifier and BlockHeader deliberately do NOT use their `CircuitFragment::circuit`
-    /// implementations here: those enforce the hash bindings unconditionally, but the full
-    /// Wormhole circuit must make them conditional to support dummy proofs. The conditional
-    /// bindings are added in `connect_shared_targets` via
-    /// `Nullifier::conditional_hash_binding` and
-    /// `BlockHeader::conditional_block_hash_binding`, gated on an in-circuit `is_not_dummy`
-    /// flag.
+    /// Nullifier, BlockHeader, and ZkMerkleProofData deliberately do NOT use their
+    /// `CircuitFragment::circuit` implementations here: those enforce the hash/root
+    /// bindings unconditionally, but the full Wormhole circuit must make them conditional
+    /// to support dummy proofs. The conditional bindings are added in
+    /// `connect_shared_targets` via `Nullifier::conditional_hash_binding`,
+    /// `BlockHeader::conditional_block_hash_binding`, and
+    /// `ZkMerkleProofData::conditional_root_binding`, gated on an in-circuit
+    /// `is_not_dummy` flag.
     pub fn build_leaf_constraints(
         targets: &CircuitTargets,
         builder: &mut impl GadgetBuilder<F, D>,
     ) {
         use crate::block_header::BlockHeader;
         UnspendableAccount::constraints(&targets.unspendable_account, builder);
-        ZkMerkleProofData::constraints(&targets.zk_merkle_proof, builder);
+        let computed_merkle_root =
+            ZkMerkleProofData::compute_root(&targets.zk_merkle_proof, builder);
         BlockHeader::circuit_without_hash_binding(&targets.block_header, builder);
-        connect_shared_targets(targets, builder);
+        connect_shared_targets(targets, computed_merkle_root, builder);
     }
 
-    fn connect_shared_targets(targets: &CircuitTargets, builder: &mut impl GadgetBuilder<F, D>) {
+    fn connect_shared_targets(
+        targets: &CircuitTargets,
+        computed_merkle_root: plonky2::hash::hash_types::HashOutTarget,
+        builder: &mut impl GadgetBuilder<F, D>,
+    ) {
         builder.connect_hashes(targets.nullifier.secret, targets.unspendable_account.secret);
 
         // Transfer count: connect nullifier's transfer_count to zk_merkle_proof's
@@ -255,6 +262,19 @@ pub mod circuit_logic {
             .elements
             .iter()
             .zip(&targets.zk_merkle_proof.leaf.to_account.elements)
+        {
+            builder.connect(a, b);
+        }
+
+        // Bind header.zk_tree_root directly to zk_merkle_proof.root_hash so the
+        // conditional root check below enforces computed_merkle_root == header.zk_tree_root
+        // in one step instead of two.
+        for (&a, &b) in targets
+            .block_header
+            .header
+            .zk_tree_root
+            .iter()
+            .zip(&targets.zk_merkle_proof.root_hash.elements)
         {
             builder.connect(a, b);
         }
@@ -282,10 +302,6 @@ pub mod circuit_logic {
         let dummy_input = builder.mul(is_dummy.target, targets.zk_merkle_proof.leaf.input_amount);
         builder.connect(dummy_input, zero);
 
-        // Connect is_not_dummy in zk_merkle_proof.
-        // This allows the ZK Merkle proof circuit to detect dummy proofs (block_hash == 0).
-        builder.connect(targets.zk_merkle_proof.is_not_dummy.target, is_not_dummy);
-
         // Nullifier validation: nullifier == H(H(salt + secret + transfer_count))
         // Skip this validation for dummy proofs (block_hash == 0).
         // This allows dummy proofs to use random nullifiers for better privacy.
@@ -301,25 +317,26 @@ pub mod circuit_logic {
             is_not_dummy,
         );
 
-        // ZK tree root validation: header.zk_tree_root == zk_merkle_proof.root_hash
-        // This is the CRITICAL constraint that binds the Merkle proof to the block header.
-        // Without this, a malicious prover could supply any valid Merkle proof unrelated
-        // to the claimed block header.
-        //
-        // The security chain is:
-        // 1. block_hash commits to zk_tree_root (via header preimage)
-        // 2. zk_tree_root == zk_merkle_proof.root_hash (this constraint)
-        // 3. zk_merkle_proof.root_hash == computed merkle root (in ZkMerkleProofData::circuit)
-        // 4. computed merkle root is derived from leaf data
-        //
-        // Skip this validation for dummy proofs (block_hash == 0).
-        for i in 0..4 {
-            let diff = builder.sub(
-                targets.block_header.header.zk_tree_root[i],
-                targets.zk_merkle_proof.root_hash.elements[i],
-            );
-            let result = builder.mul(diff, is_not_dummy);
-            builder.connect(result, zero);
-        }
+        // ZK tree root validation: computed_merkle_root == header.zk_tree_root
+        // (via root_hash connected above). Skip for dummy proofs (block_hash == 0).
+        ZkMerkleProofData::conditional_root_binding(
+            &targets.zk_merkle_proof,
+            computed_merkle_root,
+            builder,
+            is_not_dummy,
+        );
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::circuit_logic::WormholeCircuit;
+    use qp_wormhole_inputs::PUBLIC_INPUTS_FELTS_LEN;
+
+    #[test]
+    fn production_leaf_circuit_stays_at_degree_7() {
+        let data = WormholeCircuit::default().build_circuit();
+        assert_eq!(data.common.degree_bits(), 7);
+        assert_eq!(data.common.num_public_inputs, PUBLIC_INPUTS_FELTS_LEN);
     }
 }

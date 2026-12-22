@@ -379,8 +379,8 @@ where
 /// proofs without compromising security - the aggregator that verifies these proofs runs in a
 /// trusted environment anyway.
 ///
-/// The leaf is a 2^8-degree circuit, so its FRI blowup is cheap (`rate_bits = 7` is a
-/// 2^15-row LDE) and buys 128 bits with 16 query rounds. The private batch verifies
+/// The leaf is a 2^7-degree circuit, so its FRI blowup is cheap (`rate_bits = 7` is a
+/// 2^14-row LDE) and buys 128 bits with 16 query rounds. The private batch verifies
 /// one leaf per slot recursively, and that cost scales with the leaf's query count
 /// (~2,480 gates per leaf here, against ~2,730 at `rate_bits = 6` with 19 queries).
 /// Leaves are proven client-side, so the rate trades leaf prover time (each bit doubles
@@ -884,7 +884,7 @@ mod soundness_bits_tests {
     #[test]
     fn canonical_configs_are_bounded_only_by_the_quotient_identity() {
         for (config, degree_bits, quotient_bits) in [
-            (wormhole_leaf_circuit_config(), 8, 116),
+            (wormhole_leaf_circuit_config(), 7, 117),
             (wormhole_private_batch_circuit_config(), 15, 109),
             (wormhole_public_batch_circuit_config(), 19, 105),
         ] {
@@ -896,7 +896,7 @@ mod soundness_bits_tests {
     #[test]
     fn two_permutation_challenges_fall_short_of_128_bits() {
         for (mut config, degree_bits, bits) in [
-            (wormhole_leaf_circuit_config(), 8, 100),
+            (wormhole_leaf_circuit_config(), 7, 102),
             (wormhole_private_batch_circuit_config(), 15, 86),
             (wormhole_public_batch_circuit_config(), 19, 76),
         ] {
