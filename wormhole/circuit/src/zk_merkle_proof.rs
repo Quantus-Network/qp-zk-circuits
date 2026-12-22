@@ -23,9 +23,12 @@ use alloc::vec::Vec;
 use core::array;
 use plonky2::{
     field::types::Field,
-    hash::hash_types::{HashOut, HashOutTarget},
+    hash::{
+        hash_types::{HashOut, HashOutTarget},
+        poseidon2::Poseidon2Hash,
+    },
     iop::target::{BoolTarget, Target},
-    plonk::circuit_builder::CircuitBuilder,
+    plonk::{circuit_builder::CircuitBuilder, config::Hasher},
 };
 
 use crate::inputs::CircuitInputs;
@@ -33,7 +36,6 @@ use crate::substrate_account::AccountTargets;
 use zk_circuits_common::{
     circuit::{CircuitFragment, D, F},
     gadget_builder::GadgetBuilder,
-    gadgets::{enforce_target_less_than_const, is_const_less_than},
     zk_merkle::{Hash256, HASH_NUM_FELTS, MAX_DEPTH, SIBLINGS_PER_LEVEL},
 };
 
@@ -117,20 +119,18 @@ impl ZkLeafTargets {
 pub struct ZkMerkleProofTargets {
     /// Expected root hash (4 felts)
     pub root_hash: HashOutTarget,
-    /// Proof depth (number of levels)
-    pub depth: Target,
-    /// Sibling hashes at each level (3 siblings per level, each 4 felts)
-    /// Siblings are provided in **sorted order** (excluding current hash).
-    /// Padded to MAX_DEPTH levels.
-    pub siblings: Vec<[HashOutTarget; SIBLINGS_PER_LEVEL]>,
-    /// Position hints (0-3) for each level indicating where current hash
-    /// should be inserted among the sorted siblings.
-    /// Padded to MAX_DEPTH levels.
-    pub positions: Vec<Target>,
+    /// Monotonic per-level active flags (`active[i] => active[i - 1]`),
+    /// encoding `depth ∈ 0..=MAX_DEPTH` as `active[level] = (level < depth)`.
+    pub active: Vec<BoolTarget>,
+    /// All 4 child hashes at each level (each 4 felts), padded to `MAX_DEPTH`.
+    /// The circuit constrains `children[level][pos] == current_hash` before
+    /// hashing the 4 children.
+    pub children: Vec<[HashOutTarget; 4]>,
+    /// 2-bit position selector `[lo, hi]` (`pos = lo + 2 * hi ∈ {0, 1, 2, 3}`)
+    /// for each level, padded to `MAX_DEPTH`.
+    pub pos_bits: Vec<[BoolTarget; 2]>,
     /// Leaf data targets
     pub leaf: ZkLeafTargets,
-    /// Flag for dummy proof detection
-    pub is_not_dummy: BoolTarget,
 }
 
 impl ZkMerkleProofTargets {
@@ -138,28 +138,26 @@ impl ZkMerkleProofTargets {
         // Leaf targets (includes public inputs)
         let leaf = ZkLeafTargets::new(builder);
 
-        // Proof structure targets
         let root_hash = builder.add_virtual_hash();
-        let depth = builder.add_virtual_target();
-        let is_not_dummy = builder.add_virtual_bool_target_safe();
 
-        // Siblings for each level (padded to MAX_DEPTH)
-        let siblings: Vec<[HashOutTarget; SIBLINGS_PER_LEVEL]> = (0..MAX_DEPTH)
+        let active: Vec<BoolTarget> = (0..MAX_DEPTH)
+            .map(|_| builder.add_virtual_bool_target_safe())
+            .collect();
+
+        let children: Vec<[HashOutTarget; 4]> = (0..MAX_DEPTH)
             .map(|_| array::from_fn(|_| builder.add_virtual_hash()))
             .collect();
 
-        // Position hints for each level (padded to MAX_DEPTH)
-        let positions: Vec<Target> = (0..MAX_DEPTH)
-            .map(|_| builder.add_virtual_target())
+        let pos_bits: Vec<[BoolTarget; 2]> = (0..MAX_DEPTH)
+            .map(|_| array::from_fn(|_| builder.add_virtual_bool_target_safe()))
             .collect();
 
         Self {
             root_hash,
-            depth,
-            siblings,
-            positions,
+            active,
+            children,
+            pos_bits,
             leaf,
-            is_not_dummy,
         }
     }
 }
@@ -442,129 +440,57 @@ impl TryFrom<&CircuitInputs> for ZkMerkleProofData {
 // ============================================================================
 
 impl ZkMerkleProofData {
-    /// The Merkle-proof constraints: 32-bit range checks on the leaf fields, the leaf hash,
-    /// `depth ≤ MAX_DEPTH`, the `MAX_DEPTH`-level walk to the root, and (for non-dummy
-    /// proofs) `root == root_hash`.
-    pub fn constraints(targets: &ZkMerkleProofTargets, builder: &mut impl GadgetBuilder<F, D>) {
-        let zero = builder.zero();
-
+    /// Leaf range checks, leaf hash, monotonic active-level flags, and the
+    /// `MAX_DEPTH`-level Merkle walk, returning the reconstructed root hash.
+    ///
+    /// Does not bind the returned root to `targets.root_hash`; callers must
+    /// either connect them unconditionally ([`Self::constraints`]) or gate the
+    /// check on `is_not_dummy` ([`Self::conditional_root_binding`]).
+    pub fn compute_root(
+        targets: &ZkMerkleProofTargets,
+        builder: &mut impl GadgetBuilder<F, D>,
+    ) -> HashOutTarget {
         // Range check 32-bit targets
         for target in targets.leaf.collect_32_bit_targets() {
             builder.range_check(target, 32);
         }
 
         // Compute leaf hash using injective Poseidon (matches chain's hash_leaf)
-        // The chain uses qp_poseidon_core::hash_bytes which is injective (4 bytes/felt)
         let leaf_felts = targets.leaf.collect_for_hash();
         let leaf_hash = builder.poseidon2_hash_no_pad(leaf_felts);
 
-        // Enforce depth <= MAX_DEPTH (proof can have at most MAX_DEPTH levels)
-        let n_log = (usize::BITS - MAX_DEPTH.leading_zeros()) as usize;
-        enforce_target_less_than_const(builder, targets.depth, MAX_DEPTH + 1, n_log);
+        // Monotonic active flags: active[i] => active[i - 1], encoding depth in 0..=MAX_DEPTH.
+        for level in 1..MAX_DEPTH {
+            let prev_and_curr = builder.and(targets.active[level - 1], targets.active[level]);
+            builder.connect(prev_and_curr.target, targets.active[level].target);
+        }
 
-        // Merkle proof verification: walk from leaf to root
-        // The prover provides sorted siblings and a position hint at each level.
-        // We insert current_hash at the indicated position and hash.
         let mut current_hash = leaf_hash;
 
         for level in 0..MAX_DEPTH {
-            // is_active_level = (level < depth)
-            let is_active_level = is_const_less_than(builder, level, targets.depth, n_log);
+            let children = &targets.children[level];
+            let [pos_lo, pos_hi] = targets.pos_bits[level];
 
-            // Get siblings and position for this level
-            let siblings = &targets.siblings[level];
-            let position = targets.positions[level];
+            // Constrain children[pos_lo + 2 * pos_hi] == current_hash for all 4 limbs.
+            for e in 0..HASH_NUM_FELTS {
+                let chosen_01 =
+                    builder.select(pos_lo, children[1].elements[e], children[0].elements[e]);
+                let chosen_23 =
+                    builder.select(pos_lo, children[3].elements[e], children[2].elements[e]);
+                let chosen = builder.select(pos_hi, chosen_23, chosen_01);
+                builder.connect(chosen, current_hash.elements[e]);
+            }
 
-            // Range check position to be 0-3 (2 bits)
-            builder.range_check(position, 2);
-
-            // Insert current_hash at the position indicated by the hint.
-            // Position 0: [current, sib0, sib1, sib2]
-            // Position 1: [sib0, current, sib1, sib2]
-            // Position 2: [sib0, sib1, current, sib2]
-            // Position 3: [sib0, sib1, sib2, current]
-            //
-            // We use select based on position to build each slot:
-            let one = builder.one();
-            let two = builder.constant(F::from_canonical_usize(2));
-            let three = builder.constant(F::from_canonical_usize(3));
-
-            let pos_is_0 = builder.is_equal(position, zero);
-            let pos_is_1 = builder.is_equal(position, one);
-            let pos_is_2 = builder.is_equal(position, two);
-            let pos_is_3 = builder.is_equal(position, three);
-
-            // Build the 4 children in sorted order based on position
-            // child[i] = current if position == i, else siblings shifted appropriately
-            let children: [HashOutTarget; 4] = array::from_fn(|slot| {
-                // For each slot, determine which hash goes there
-                // slot 0: current if pos==0, else sib0
-                // slot 1: current if pos==1, else (sib0 if pos==0, else sib1)
-                // slot 2: current if pos==2, else (sib1 if pos<=1, else sib2)
-                // slot 3: current if pos==3, else sib2
-                //
-                // Simpler formulation:
-                // - If position == slot: use current_hash
-                // - Else: use siblings[slot - (1 if slot > position else 0)]
-                //
-                // We can compute this with selects:
-                HashOutTarget {
-                    elements: array::from_fn(|e| {
-                        match slot {
-                            0 => {
-                                // slot 0: current if pos==0, else sib0
-                                builder.select(
-                                    pos_is_0,
-                                    current_hash.elements[e],
-                                    siblings[0].elements[e],
-                                )
-                            }
-                            1 => {
-                                // slot 1: current if pos==1, else (sib0 if pos==0, else sib1)
-                                let not_current = builder.select(
-                                    pos_is_0,
-                                    siblings[0].elements[e],
-                                    siblings[1].elements[e],
-                                );
-                                builder.select(pos_is_1, current_hash.elements[e], not_current)
-                            }
-                            2 => {
-                                // slot 2: current if pos==2, else (sib1 if pos<=1, else sib2)
-                                let pos_le_1 = builder.or(pos_is_0, pos_is_1);
-                                let not_current = builder.select(
-                                    pos_le_1,
-                                    siblings[1].elements[e],
-                                    siblings[2].elements[e],
-                                );
-                                builder.select(pos_is_2, current_hash.elements[e], not_current)
-                            }
-                            3 => {
-                                // slot 3: current if pos==3, else sib2
-                                builder.select(
-                                    pos_is_3,
-                                    current_hash.elements[e],
-                                    siblings[2].elements[e],
-                                )
-                            }
-                            _ => unreachable!(),
-                        }
-                    }),
-                }
-            });
-
-            // Concatenate all 4 children hashes and compute parent hash
-            // The chain uses compact encoding (8 bytes/felt) for internal nodes
-            let mut parent_preimage = Vec::with_capacity(16); // 4 hashes * 4 felts each
-            for child in &children {
+            let mut parent_preimage = Vec::with_capacity(16);
+            for child in children {
                 parent_preimage.extend_from_slice(&child.elements);
             }
             let parent_hash = builder.poseidon2_hash_no_pad(parent_preimage);
 
-            // Update current_hash: use parent_hash if active level, else keep current
             current_hash = HashOutTarget {
                 elements: array::from_fn(|i| {
                     builder.select(
-                        is_active_level,
+                        targets.active[level],
                         parent_hash.elements[i],
                         current_hash.elements[i],
                     )
@@ -572,12 +498,28 @@ impl ZkMerkleProofData {
             };
         }
 
-        // Verify final hash equals expected root (only for non-dummy proofs)
+        current_hash
+    }
+
+    /// Enforce `(computed_root - targets.root_hash) * is_not_dummy == 0`.
+    pub fn conditional_root_binding(
+        targets: &ZkMerkleProofTargets,
+        computed_root: HashOutTarget,
+        builder: &mut impl GadgetBuilder<F, D>,
+        is_not_dummy: Target,
+    ) {
+        let zero = builder.zero();
         for i in 0..HASH_NUM_FELTS {
-            let diff = builder.sub(current_hash.elements[i], targets.root_hash.elements[i]);
-            let result = builder.mul(diff, targets.is_not_dummy.target);
+            let diff = builder.sub(computed_root.elements[i], targets.root_hash.elements[i]);
+            let result = builder.mul(diff, is_not_dummy);
             builder.connect(result, zero);
         }
+    }
+
+    /// Unconditional Merkle-proof constraints for standalone fragment use.
+    pub fn constraints(targets: &ZkMerkleProofTargets, builder: &mut impl GadgetBuilder<F, D>) {
+        let computed_root = Self::compute_root(targets, builder);
+        builder.connect_hashes(computed_root, targets.root_hash);
     }
 }
 
@@ -622,23 +564,14 @@ impl CircuitFragment for ZkMerkleProofData {
             },
         )?;
 
-        // Set depth
-        pw.set_target(targets.depth, F::from_canonical_usize(self.depth))?;
-
-        // NOTE: is_not_dummy is computed in connect_shared_targets and connected
-        // to the zk_merkle_proof target, so we don't set it here.
-        // Setting it would cause a "partition set twice" error.
-
-        // Set siblings and positions (pad with zeros for unused levels)
         let zero_hash = [F::ZERO; HASH_NUM_FELTS];
-        for level in 0..MAX_DEPTH {
-            let level_siblings = self.siblings.get(level);
-            for sib_idx in 0..SIBLINGS_PER_LEVEL {
-                let hash = level_siblings.map(|s| s[sib_idx]).unwrap_or(zero_hash);
-                pw.set_hash_target(targets.siblings[level][sib_idx], HashOut { elements: hash })?;
-            }
+        let mut current_hash = Poseidon2Hash::hash_no_pad(&self.leaf.collect_for_hash()).elements;
 
-            // Set position hint (default to 0 for unused levels)
+        for level in 0..MAX_DEPTH {
+            let is_active = level < self.depth;
+            pw.set_bool_target(targets.active[level], is_active)?;
+
+            // Position hint (default to 0 for unused levels)
             let position = self.positions.get(level).copied().unwrap_or(0);
             if position > 3 {
                 bail!(
@@ -647,7 +580,31 @@ impl CircuitFragment for ZkMerkleProofData {
                     level
                 );
             }
-            pw.set_target(targets.positions[level], F::from_canonical_u8(position))?;
+            pw.set_bool_target(targets.pos_bits[level][0], (position & 1) != 0)?;
+            pw.set_bool_target(targets.pos_bits[level][1], (position & 2) != 0)?;
+
+            let level_siblings = self.siblings.get(level);
+            let mut children = [zero_hash; 4];
+            let mut sibling_index = 0;
+            for (slot, child) in children.iter_mut().enumerate() {
+                if slot == position as usize {
+                    *child = current_hash;
+                } else {
+                    *child = level_siblings
+                        .map(|siblings| siblings[sibling_index])
+                        .unwrap_or(zero_hash);
+                    sibling_index += 1;
+                }
+                pw.set_hash_target(targets.children[level][slot], HashOut { elements: *child })?;
+            }
+
+            if is_active {
+                let mut parent_preimage = Vec::with_capacity(16);
+                for child in &children {
+                    parent_preimage.extend_from_slice(child);
+                }
+                current_hash = Poseidon2Hash::hash_no_pad(&parent_preimage).elements;
+            }
         }
 
         // Set leaf targets
@@ -679,8 +636,6 @@ mod tests {
 
         let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
         let targets = ZkMerkleProofTargets::new(&mut builder);
-        let one = builder.one();
-        builder.connect(targets.is_not_dummy.target, one);
         ZkMerkleProofData::circuit(&targets, &mut builder);
         let circuit = builder.build::<C>();
 
@@ -691,6 +646,191 @@ mod tests {
         data.fill_targets(&mut pw, targets).unwrap();
         let proof = circuit.prove(pw).unwrap();
         circuit.verify(proof).unwrap();
+    }
+
+    #[test]
+    fn leaf_fragment_proves_max_depth_all_positions() {
+        use plonky2::{
+            hash::poseidon2::Poseidon2Hash,
+            iop::witness::PartialWitness,
+            plonk::{circuit_builder::CircuitBuilder, circuit_data::CircuitConfig, config::Hasher},
+        };
+        use zk_circuits_common::{
+            circuit::{C, D},
+            serialization::{bytes_to_digest, digest_to_bytes},
+        };
+
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let targets = ZkMerkleProofTargets::new(&mut builder);
+        ZkMerkleProofData::circuit(&targets, &mut builder);
+        let circuit = builder.build::<C>();
+
+        let leaf = ZkLeafData::new([7u8; 32], 42, 3, 500);
+        let mut current = Poseidon2Hash::hash_no_pad(&leaf.collect_for_hash()).elements;
+        let mut siblings = Vec::with_capacity(MAX_DEPTH);
+        let mut positions = Vec::with_capacity(MAX_DEPTH);
+
+        for level in 0..MAX_DEPTH {
+            let pos = (level % 4) as u8;
+            let level_siblings = [
+                [(level as u8).wrapping_add(1); 32],
+                [(level as u8).wrapping_add(17); 32],
+                [(level as u8).wrapping_add(33); 32],
+            ];
+            let mut preimage = Vec::with_capacity(16);
+            let mut sib_idx = 0;
+            for slot in 0..4 {
+                if slot == pos as usize {
+                    preimage.extend_from_slice(&current);
+                } else {
+                    preimage.extend_from_slice(&bytes_to_digest(&level_siblings[sib_idx]));
+                    sib_idx += 1;
+                }
+            }
+            current = Poseidon2Hash::hash_no_pad(&preimage).elements;
+            siblings.push(level_siblings);
+            positions.push(pos);
+        }
+
+        let data =
+            ZkMerkleProofData::new(digest_to_bytes(&current), siblings, positions, leaf, true);
+        let mut pw = PartialWitness::new();
+        data.fill_targets(&mut pw, targets).unwrap();
+        let proof = circuit.prove(pw).unwrap();
+        circuit.verify(proof).unwrap();
+    }
+
+    #[test]
+    fn leaf_fragment_rejects_non_monotonic_active_flags() {
+        use plonky2::{
+            hash::poseidon2::Poseidon2Hash,
+            iop::witness::{PartialWitness, WitnessWrite},
+            plonk::{circuit_builder::CircuitBuilder, circuit_data::CircuitConfig, config::Hasher},
+        };
+        use zk_circuits_common::circuit::{C, D};
+
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let targets = ZkMerkleProofTargets::new(&mut builder);
+        ZkMerkleProofData::circuit(&targets, &mut builder);
+        let circuit = builder.build::<C>();
+
+        let leaf = ZkLeafData::new([9u8; 32], 0, 0, 1);
+        let leaf_hash = Poseidon2Hash::hash_no_pad(&leaf.collect_for_hash()).elements;
+        let zero_hash = [F::ZERO; HASH_NUM_FELTS];
+        let mut preimage = Vec::with_capacity(16);
+        preimage.extend_from_slice(&leaf_hash);
+        for _ in 0..3 {
+            preimage.extend_from_slice(&zero_hash);
+        }
+        let parent_hash = Poseidon2Hash::hash_no_pad(&preimage).elements;
+
+        let mut pw = PartialWitness::new();
+        pw.set_hash_target(
+            targets.root_hash,
+            HashOut {
+                elements: parent_hash,
+            },
+        )
+        .unwrap();
+        pw.set_target_arr(&targets.leaf.to_account.elements, &leaf.to_account)
+            .unwrap();
+        pw.set_target_arr(&targets.leaf.transfer_count, &leaf.transfer_count)
+            .unwrap();
+        pw.set_target(targets.leaf.asset_id, leaf.asset_id).unwrap();
+        pw.set_target(targets.leaf.input_amount, leaf.input_amount)
+            .unwrap();
+
+        for level in 0..MAX_DEPTH {
+            // Non-monotonic: inactive at level 0, active at level 1.
+            pw.set_bool_target(targets.active[level], level == 1)
+                .unwrap();
+            pw.set_bool_target(targets.pos_bits[level][0], false)
+                .unwrap();
+            pw.set_bool_target(targets.pos_bits[level][1], false)
+                .unwrap();
+            let current = if level <= 1 { leaf_hash } else { parent_hash };
+            pw.set_hash_target(targets.children[level][0], HashOut { elements: current })
+                .unwrap();
+            for slot in 1..4 {
+                pw.set_hash_target(
+                    targets.children[level][slot],
+                    HashOut {
+                        elements: zero_hash,
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        assert!(circuit.prove(pw).is_err());
+    }
+
+    #[test]
+    fn leaf_fragment_rejects_mismatched_child_slot() {
+        use plonky2::{
+            hash::poseidon2::Poseidon2Hash,
+            iop::witness::{PartialWitness, WitnessWrite},
+            plonk::{circuit_builder::CircuitBuilder, circuit_data::CircuitConfig, config::Hasher},
+        };
+        use zk_circuits_common::circuit::{C, D};
+
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let targets = ZkMerkleProofTargets::new(&mut builder);
+        ZkMerkleProofData::circuit(&targets, &mut builder);
+        let circuit = builder.build::<C>();
+
+        let leaf = ZkLeafData::new([9u8; 32], 0, 0, 1);
+        let leaf_hash = Poseidon2Hash::hash_no_pad(&leaf.collect_for_hash()).elements;
+        let zero_hash = [F::ZERO; HASH_NUM_FELTS];
+        let mut preimage = Vec::with_capacity(16);
+        preimage.extend_from_slice(&zero_hash);
+        preimage.extend_from_slice(&leaf_hash);
+        preimage.extend_from_slice(&zero_hash);
+        preimage.extend_from_slice(&zero_hash);
+        let parent_hash = Poseidon2Hash::hash_no_pad(&preimage).elements;
+
+        let mut pw = PartialWitness::new();
+        pw.set_hash_target(
+            targets.root_hash,
+            HashOut {
+                elements: parent_hash,
+            },
+        )
+        .unwrap();
+        pw.set_target_arr(&targets.leaf.to_account.elements, &leaf.to_account)
+            .unwrap();
+        pw.set_target_arr(&targets.leaf.transfer_count, &leaf.transfer_count)
+            .unwrap();
+        pw.set_target(targets.leaf.asset_id, leaf.asset_id).unwrap();
+        pw.set_target(targets.leaf.input_amount, leaf.input_amount)
+            .unwrap();
+
+        for level in 0..MAX_DEPTH {
+            pw.set_bool_target(targets.active[level], level == 0)
+                .unwrap();
+            // Point pos_bits to slot 0, while placing leaf_hash in slot 1 at level 0.
+            pw.set_bool_target(targets.pos_bits[level][0], false)
+                .unwrap();
+            pw.set_bool_target(targets.pos_bits[level][1], false)
+                .unwrap();
+            for slot in 0..4 {
+                let hash = if level == 0 {
+                    if slot == 1 {
+                        leaf_hash
+                    } else {
+                        zero_hash
+                    }
+                } else if slot == 0 {
+                    parent_hash
+                } else {
+                    zero_hash
+                };
+                pw.set_hash_target(targets.children[level][slot], HashOut { elements: hash })
+                    .unwrap();
+            }
+        }
+
+        assert!(circuit.prove(pw).is_err());
     }
 
     /// The leaf data contains deposit-identifying fields. Keep them out of

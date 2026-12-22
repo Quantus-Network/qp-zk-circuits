@@ -74,14 +74,14 @@ hermetic. Toolchain is pinned in `lean-toolchain` (Lean `v4.30`).
 | `WA s = H(H(salt_wh ‖ s))` (`RandomOracle.WA`) | C2 | `UnspendableAccount::from_secret` / `::circuit` — `wormhole/circuit/src/unspendable_account.rs` (salt `UNSPENDABLE_SALT = "wormhole"`) |
 | `Null s c = H(H(salt_null ‖ s ‖ c))` (`RandomOracle.Null`) | C1 | `Nullifier::from_preimage` — `nullifier.rs` (salt `NULLIFIER_SALT = "~nullif~"`); in-circuit in `connect_shared_targets` — `circuit.rs:282–304` |
 | `LeafPublic.inputAmount` is the final intermediate PI | aggregate-fee interface | leaf PI registration / parser (`INPUT_AMOUNT_INDEX = 10`); consumed only by private batch, not forwarded |
-| `leafHash` preimage order `to_account ‖ tc ‖ asset_id ‖ input` | C3 | `ZkLeaf::collect_for_hash` — `zk_merkle_proof.rs:101–112,419–422` |
-| `nodeHash` 4-ary `H(c0‖c1‖c2‖c3)` | C3 | `zk_merkle_proof.rs:518–524` |
-| `computeRoot` / `stepUp` position insert | C3 | Merkle walk + position `select` — `zk_merkle_proof.rs:433–536` |
-| `depth ≤ maxDepth`, `pos < 4` | C3 | `enforce_target_less_than_const`, `range_check(position, 2)` — `zk_merkle_proof.rs:425–426,441–442` |
-| `inRange 32 …` (transfer_count ×2, asset_id, input) | C3/interface | `ZkLeaf::collect_32_bit_targets` + `range_check(_,32)` |
+| `leafHash` preimage order `to_account ‖ tc ‖ asset_id ‖ input` | C3 | `ZkLeafTargets::collect_for_hash` — `zk_merkle_proof.rs` |
+| `nodeHash` 4-ary `H(c0‖c1‖c2‖c3)` | C3 | `ZkMerkleProofData::compute_root` — `zk_merkle_proof.rs` |
+| `computeRoot` / `stepUp` child membership | C3 | `children[pos_lo + 2 * pos_hi] == current_hash` binary `select` tree — `zk_merkle_proof.rs` |
+| `depth ≤ maxDepth`, `pos < 4` | C3 | monotonic boolean `active[0..MAX_DEPTH]`, 2-bit boolean `pos_bits` — `zk_merkle_proof.rs` |
+| `inRange 32 …` (transfer_count ×2, asset_id, input) | C3/interface | `ZkLeafTargets::collect_32_bit_targets` + `range_check(_,32)` |
 | `inRange 32 block_number` | C4 | `range_check(_, 32)` — `block_header/mod.rs:71–73` |
 | `headerPreimage` order | C4 | `HeaderTargets::collect_to_vec` — `block_header/header.rs:63–75` |
-| root binding `zkTreeRoot = rootHash` | C4 | `connect_shared_targets` — `circuit.rs:331–338` |
+| root binding `zkTreeRoot = rootHash` | C4 | `connect` in `connect_shared_targets` + `conditional_root_binding` — `circuit.rs`, `zk_merkle_proof.rs` |
 | dummy gating `¬isDummy → {C1, C4, root}` | §4 | `is_not_dummy` multiply-by-flag — `circuit.rs`, `zk_merkle_proof.rs` |
 | `isDummy = blockHash=0` | §4 | `is_dummy = block_hash == 0` — `circuit.rs` |
 | `isDummy → inputAmount = 0` | §4 | `is_dummy * input_amount == 0` — `circuit.rs` |
@@ -103,9 +103,9 @@ exit slots without exposing or forwarding the segment input total.
 | `maskedInputTotal` | dummy-mask real leaf inputs before summing |
 | `∀ s ∈ out.exitSlots, inRange 32 s.amount` | `range_check(slot.amount, 32)` over the witnessed exit slots — `circuit_logic.rs` |
 | `privateBatchFeeOk`: `fee_bps ≤ 10000` and `outputExitTotal·10000 ≤ sum_in·(10000−fee_bps)` | one aggregate check per private segment over the prover-chosen exits; no totals are forwarded |
-| `realNullifiersDistinct` (pairwise-distinct real nullifiers, anti-replay) | `and(and(is_real_i, is_real_j), digest_eq(null_i, null_j)) = 0` loop over `i < j` — `circuit_logic.rs` ("Real-nullifier uniqueness") |
+| `emittedNullifiersDistinct` (pairwise-distinct emitted nullifiers across real and dummy slots) | `digest_eq(emitted_i, emitted_j) = 0` loop over `i < j` — `circuit_logic.rs` ("Emitted-nullifier uniqueness") |
 | `numExitSlots = out.exitSlots.length` | `num_exit_slots_t = constant(num_exit_slots)` — `circuit_logic.rs` |
-| **thm** `RPrivateBatch_settles_distinct_spends`: `outputExitTotal ≤ rawInputTotal (realLeaves)` ∧ `(realNullifiers).Nodup` | the property the uniqueness constraint protects: settled value is backed by distinct spends |
+| **thm** `RPrivateBatch_nullifiers_nodup`, `RPrivateBatch_realNullifiersDistinct`, `RPrivateBatch_settles_distinct_spends` | all emitted nullifiers are `Nodup`; real nullifiers inherit distinctness and settled value is backed by distinct spends |
 | **thm** `RPrivateBatch_real_nullifier_mem`, `RPrivateBatch_exitSlots_length` | every real nullifier reaches the output; the exit region has exactly `numExitSlots` slots |
 | **thm** `RPrivateBatch_fee_conservation`, `RPrivateBatch_settlement_le_input` | the aggregate fee inequality and its unscaled corollary bound the settled output |
 | **thm** `maskedInputTotal_mul_feeDenominator_lt_modulus`, `slotsTotal_mul_feeDenominator_lt_modulus`, `privateBatchFeeRhs_lt_modulus` | scaled fee operands cannot wrap for ≤64 leaves / ≤64 slots with 32-bit amounts |
@@ -209,13 +209,14 @@ step is the Phase-4 preimage game, as for the other security theorems.
    `blockHash = 0` as the dummy sentinel (`sentinels_agree` is `Iff.rfl`), and
    `Rleaf` forces a dummy's `inputAmount` to zero, so the wrapper's input mask is
    defense in depth (`rawInputTotal_eq_maskedInputTotal_of_Rleaf`).
-8. **Real-nullifier uniqueness.** ~~Not modeled.~~ **Done.** `realNullifiersDistinct`
-   is a clause of `RPrivateBatch` (and `PrivateBatchCircuit`), mirroring the
-   circuit's pairwise `i < j` loop. `RPrivateBatch_settles_distinct_spends` is the
-   theorem the constraint exists for: the settled total is covered by the burns of
-   the real children, whose nullifiers are `Nodup`. Not enforced (and not claimed): a
-   *dummy* nullifier `DNull(u)` colliding with a real one — dummies never settle, so
-   the circuit exempts them.
+8. **Emitted-nullifier uniqueness.** ~~Not modeled.~~ **Done.** `emittedNullifiersDistinct`
+   (`out.nullifiers.Nodup`) is a clause of `RPrivateBatch` (and `PrivateBatchCircuit`),
+   mirroring the circuit's pairwise `i < j` loop over all emitted nullifiers (real and
+   dummy alike). `RPrivateBatch_nullifiers_nodup` exposes distinctness of all emitted
+   nullifiers (closing intra-segment dummy/dummy and dummy/real collisions, which matter
+   because the live pallet persists non-zero dummy-leaf nullifiers);
+   `RPrivateBatch_realNullifiersDistinct` and `RPrivateBatch_settles_distinct_spends`
+   derive real-nullifier distinctness and distinct-spend backing from it.
 5. ~~**`exit_account_1/2` are unconstrained at the leaf.**~~ **Moot.** The leaf no
    longer carries exit accounts; exit slots are private-batch witnesses bound only
    by `privateBatchFeeOk`, and the leaf layout gives a poisoned dummy template no

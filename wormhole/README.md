@@ -129,11 +129,11 @@ inside any circuit in this repository**. The layers split the work as follows.
   choose the nullifier independently of the deposit it is spending, and one deposit event
   yields exactly one valid nullifier. (Dummy padding proofs — `block_hash == 0`, which
   forces `input_amount == 0` — are exempt from this binding; see below.)
-- **Private-batch circuit**: requires real nullifiers to be pairwise distinct within the
-  private segment. For dummy slots it substitutes the hash of a fresh random preimage and
-  emits the nullifiers in leaf-slot order. The prover shuffles the leaf slots before
-  proving, and exit slots are independent witnesses, so the public order reveals nothing
-  about which slots are real or which burn funds which payout.
+- **Private-batch circuit**: substitutes `H(H(preimage))` for dummy slots, emits the
+  nullifiers in leaf-slot order, and requires **all emitted nullifiers (real and dummy)**
+  to be pairwise distinct within the private segment. The prover shuffles the leaf slots
+  before proving, and exit slots are independent witnesses, so the public order reveals
+  nothing about which slots are real or which burn funds which payout.
 - **Public-batch circuit**: forwards the private-batch public inputs (including all
   nullifiers) verbatim into its own public inputs.
 
@@ -152,9 +152,9 @@ segments in one public batch can overlap. This is by design:
   — and aggregators (miners) are explicitly untrusted for soundness.
 
 The circuits' contract is narrower and time-independent: every non-dummy nullifier is
-well-formed and bound to a real funded deposit at the committed block, and no real
-nullifier repeats within one private segment. Global deduplication remains the settlement
-layer's responsibility because only it has authoritative state.
+well-formed and bound to a real funded deposit at the committed block, and no emitted
+nullifier (real or dummy) repeats within one private segment. Global deduplication remains
+the settlement layer's responsibility because only it has authoritative state.
 
 ### What the chain enforces (the actual double-spend boundary)
 
@@ -185,25 +185,33 @@ miner's entire batch.
 
 ### Dummy-slot nullifiers
 
-Dummy padding slots emit the hash of a **fresh random preimage** as their nullifier. Two
-reasons:
+Dummy padding slots emit `H(H(preimage))` for a prover-witnessed preimage. Honest provers
+draw a **fresh random 256-bit preimage** per slot for two reasons:
 
-- **No spurious collisions**: a fixed dummy nullifier would enter the pallet's settled set
-  on first settlement and every later batch containing a dummy slot would collide with it.
-  Random 256-bit values make collisions (with each other or with real nullifiers)
-  cryptographically negligible.
+- **No accidental collisions**: the live pallet persists all non-zero emitted nullifiers of
+  a settled segment, including dummy slots. A fixed dummy nullifier would enter the pallet's
+  settled set on first settlement and every later segment carrying it would collide. Fresh
+  random 256-bit preimages make accidental collisions cryptographically negligible.
 - **Padding privacy**: dummy slots are indistinguishable from real slots in the nullifier
   region, so observers cannot count how many real spends a batch contains from that region
   alone.
 
+Because dummy preimages are prover-chosen witnesses and the pallet persists non-zero dummy
+nullifiers, collisions are **not** impossible for an adversarial prover. Without an
+in-circuit check, a prover could craft a valid private-batch proof with colliding
+dummy/dummy or dummy/real nullifiers, causing the pallet to reject the whole segment and
+wasting aggregator work. To prevent this, the private-batch circuit enforces pairwise
+distinctness across **all emitted nullifiers** (real and dummy alike).
+
 ### What the aggregator's duplicate checks are (and are not)
 
-`ProofPool` (miner-side) maintains a pool-wide nullifier index and rejects a proof at
-admission if any of its nullifiers is already pooled, and evicts pooled proofs whose
-nullifiers settle on-chain (`evict_settled`). These checks are **operational, not
-security-critical**: they keep the miner from wasting proving time on batches the pallet
-would refuse to settle and prevent duplicate-based pool-capacity DoS. If they were bypassed
-entirely, the pallet's nullifier set would still prevent any double spend.
+`ProofPool` (miner-side) rejects a proof at admission if it repeats a nullifier within
+itself or if any of its nullifiers is already in the pool-wide nullifier index, and evicts
+pooled proofs whose nullifiers settle on-chain (`evict_settled`). These checks are
+**operational, not security-critical**: they keep the miner from wasting proving time on
+batches the pallet would refuse to settle and prevent duplicate-based pool-capacity DoS. If
+they were bypassed entirely, the pallet's nullifier set would still prevent any double
+spend.
 
 ## Aggregation System
 
@@ -224,9 +232,9 @@ production shape): up to 43 inner proofs fit `2^18`, 86 fit `2^19`, 173 fit `2^2
 
 Three terms bound a layer's soundness, and `zk_circuits_common::circuit::soundness_bits` computes the least of them. The
 conjectured FRI bound is `num_query_rounds * rate_bits + proof_of_work_bits`, 128 at every layer. The permutation argument's
-challenges are base-field elements and give `num_challenges * (64 - log2(rows * routed wires))`: three challenges are 150 bits on
-the leaf (2^8 rows), 129 on the private batch (2^15) and 114 on the public batch (2^19). The quotient identity is checked at one
-point of the quadratic extension, which no config changes: `128 - log2(9 * rows)`, rounded down to 116, 109 and 105 bits. The error
+challenges are base-field elements and give `num_challenges * (64 - log2(rows * routed wires))`: three challenges are 153 bits on
+the leaf (2^7 rows), 129 on the private batch (2^15) and 114 on the public batch (2^19). The quotient identity is checked at one
+point of the quadratic extension, which no config changes: `128 - log2(9 * rows)`, rounded down to 117, 109 and 105 bits. The error
 is the sum of the three, so raising the two configurable terms past the third buys under two bits; tests pin that each stays at or
 above it at the production degrees (a fourth public-batch challenge would reach 152 for 0.9 GB more of GPU buffers and no change in
 the total).

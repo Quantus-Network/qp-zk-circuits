@@ -316,11 +316,12 @@ impl ProofPool {
     /// Validate and admit a proof, returning the bucket key it landed in.
     ///
     /// Checks run cheapest-first EXCEPT the pool-state membership tests:
-    /// capacity limits, public-input shape, dummy sentinel, the verification
-    /// budget ([`PoolLimits::max_verifies_per_window`]), cryptographic
-    /// verification, and only THEN the bucket-cap and duplicate-nullifier
-    /// checks. Both are deliberately gated behind verification so their
-    /// rejections cannot be used as a free, unlimited membership/status
+    /// capacity limits, public-input shape, dummy sentinel, intra-proof
+    /// duplicate nullifiers, the verification budget
+    /// ([`PoolLimits::max_verifies_per_window`]), cryptographic verification,
+    /// and only THEN the bucket-cap and pool-wide duplicate-nullifier checks.
+    /// Both pool-state checks are deliberately gated behind verification so
+    /// their rejections cannot be used as a free, unlimited membership/status
     /// oracle over the pool's not-yet-settled buckets or spends (see each
     /// check site). A proof admitted here is individually valid and, by
     /// bucketing, batch-compatible with every other proof in its bucket, so
@@ -353,6 +354,19 @@ impl ProofPool {
                 "refusing to pool an all-dummy private-batch proof (block_hash == 0): \
                  it settles nothing, so settlement eviction can never drain it"
             );
+        }
+
+        // Reject proofs that repeat a nullifier within themselves: the pallet
+        // refuses any segment with duplicate nullifiers, and this depends only
+        // on the submitted proof's own public inputs (no pool state, so no
+        // membership oracle).
+        let mut seen_nullifiers = HashSet::with_capacity(metadata.1.len());
+        if metadata
+            .1
+            .iter()
+            .any(|nullifier| !seen_nullifiers.insert(*nullifier))
+        {
+            bail!("refusing to queue private-batch proof: proof contains duplicate nullifiers");
         }
 
         // Verification budget: size caps only count ADMITTED proofs, and
@@ -1430,6 +1444,55 @@ mod tests {
 
         // Control: a proof whose header matches the configured shape is admitted.
         pool.push(prove(DECLARED.num_exit_slots)).unwrap();
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn intra_proof_duplicate_nullifiers_are_rejected_before_indexing() {
+        const MULTI_LEAF_SHAPE: PrivateBatchShape = PrivateBatchShape::new(2, 2);
+        let len = aggregated_output::pi_len(MULTI_LEAF_SHAPE);
+
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let targets = builder.add_virtual_targets(len);
+        builder.range_check(targets[0], 32);
+        builder.register_public_inputs(&targets);
+        let data = builder.build::<C>();
+
+        let prove_with_nullifiers = |nullifiers: [u64; 2]| {
+            let mut values = vec![F::ZERO; len];
+            values[aggregated_output::NUM_EXIT_SLOTS_OFFSET] =
+                F::from_canonical_usize(MULTI_LEAF_SHAPE.num_exit_slots);
+            values[aggregated_output::BLOCK_HASH_OFFSET] = F::from_canonical_u64(7);
+            values[aggregated_output::exit_slots_start()] = F::from_canonical_u64(100);
+            let nullifiers_start = aggregated_output::nullifiers_start(MULTI_LEAF_SHAPE);
+            for (i, n) in nullifiers.iter().enumerate() {
+                values[nullifiers_start + i * 4] = F::from_canonical_u64(*n);
+            }
+            let mut pw = PartialWitness::new();
+            for (t, v) in targets.iter().zip(values.iter()) {
+                pw.set_target(*t, *v).unwrap();
+            }
+            data.prove(pw).unwrap()
+        };
+
+        let mut pool = ProofPool::new(
+            data.verifier_data(),
+            MULTI_LEAF_SHAPE,
+            2,
+            PoolLimits::default(),
+        )
+        .unwrap();
+
+        let err = pool.push(prove_with_nullifiers([42, 42])).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate nullifiers"),
+            "got: {err}"
+        );
+        assert!(pool.is_empty());
+
+        // The rejected proof's nullifier must not have been indexed: a valid
+        // proof carrying 42 alongside a distinct second nullifier still enters.
+        pool.push(prove_with_nullifiers([42, 43])).unwrap();
         assert_eq!(pool.len(), 1);
     }
 }
