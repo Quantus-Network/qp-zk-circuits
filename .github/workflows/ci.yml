@@ -148,10 +148,10 @@ jobs:
     timeout-minutes: 30
     env:
       # qp-plonky2 commit whose constraint-exporter readers describe the circuits on this
-      # branch (Quantus-Network/qp-plonky2#126, #138, #160, #167, #170, #169, #171). Bump it together with any
-      # change to the traced gadget-call order or the trace format; the readers fail closed on a
-      # mismatch.
-      QP_PLONKY2_REF: 2f26d9c7fcbf0fd59d5efc32508a9782795a8286
+      # branch (Quantus-Network/qp-plonky2#126, #138, #160, #167, #170, #169, #171, #173). Bump it
+      # together with any change to the traced gadget-call order or the trace format; the readers
+      # fail closed on a mismatch.
+      QP_PLONKY2_REF: f573296d1867567b88bef506cc39e7cc4b085b89
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/ubuntu
