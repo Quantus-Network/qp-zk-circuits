@@ -219,12 +219,15 @@ pub(crate) fn build_public_batch_constraints(
     // -------------------------------------------------------------------------
     let dummy_sentinel = [zero, zero, zero, zero];
     let mut is_dummy_flags: Vec<BoolTarget> = Vec::with_capacity(n_inner);
+    let mut is_real_flags: Vec<BoolTarget> = Vec::with_capacity(n_inner);
     let mut block_hashes: Vec<[Target; 4]> = Vec::with_capacity(n_inner);
     for pis_i in private_batch_pi_targets.iter().take(n_inner) {
         let block_i: [Target; 4] =
             core::array::from_fn(|j| pis_i[pbc::PRIVATE_BATCH_BLOCK_HASH_OFFSET + j]);
         let is_dummy_i = bytes_digest_eq(builder, block_i, dummy_sentinel);
+        let is_real_i = builder.not(is_dummy_i);
         is_dummy_flags.push(is_dummy_i);
+        is_real_flags.push(is_real_i);
         block_hashes.push(block_i);
     }
 
@@ -239,7 +242,7 @@ pub(crate) fn build_public_batch_constraints(
     let mut asset_ref = zero;
     let mut fee_ref = zero;
     for i in 0..n_inner {
-        let is_real_i = builder.not(is_dummy_flags[i]);
+        let is_real_i = is_real_flags[i];
         let not_found_yet = builder.not(found_real);
         let take_i = builder.and(is_real_i, not_found_yet);
 
@@ -304,15 +307,16 @@ pub(crate) fn build_public_batch_constraints(
     output_pis.push(builder.constant(F::from_canonical_usize(total_exit_slots)));
 
     // 5) Forward exit slots from all private-batch proofs, zeroing dummy inners'
-    //    slots. Genuine dummies already carry zero slots; the select makes that
-    //    an enforced invariant rather than a construction detail.
+    //    slots by multiplying with `is_real`. Genuine dummies already carry zero
+    //    amounts, and this also masks unconstrained dummy exit accounts.
     let exit_slots_start = pbc::private_batch_exit_slots_start();
     for (i, pis_i) in private_batch_pi_targets.iter().take(n_inner).enumerate() {
+        let is_real_i = is_real_flags[i].target;
         for slot_idx in 0..private_batch_exit_slots_per_proof {
             let slot_base = exit_slots_start + slot_idx * pbc::PRIVATE_BATCH_EXIT_SLOT_LEN;
             // [amount(1), exit_account(4)]
             for j in 0..pbc::PRIVATE_BATCH_EXIT_SLOT_LEN {
-                let forwarded = builder.select(is_dummy_flags[i], zero, pis_i[slot_base + j]);
+                let forwarded = builder.mul(is_real_i, pis_i[slot_base + j]);
                 output_pis.push(forwarded);
             }
         }
@@ -324,10 +328,11 @@ pub(crate) fn build_public_batch_constraints(
     //    nullifiers are hash outputs and are never zero.
     let nullifiers_start = pbc::private_batch_nullifiers_start(private_batch_shape);
     for (i, pis_i) in private_batch_pi_targets.iter().take(n_inner).enumerate() {
+        let is_real_i = is_real_flags[i].target;
         for n_idx in 0..private_batch_nullifiers_per_proof {
             let base = nullifiers_start + n_idx * 4;
             for j in 0..4 {
-                let forwarded = builder.select(is_dummy_flags[i], zero, pis_i[base + j]);
+                let forwarded = builder.mul(is_real_i, pis_i[base + j]);
                 output_pis.push(forwarded);
             }
         }
