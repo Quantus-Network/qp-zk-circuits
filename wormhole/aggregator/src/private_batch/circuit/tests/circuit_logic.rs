@@ -444,6 +444,94 @@ fn private_batch_masking_uniqueness_and_privacy_regressions() {
 }
 
 #[test]
+fn private_batch_rejects_dummy_nullifier_collisions() {
+    const SHAPE: PrivateBatchShape = PrivateBatchShape::new(3, 1);
+
+    let (leaf_data, leaf_targets) = build_fake_leaf_circuit();
+    let (data, targets) = build_private_batch(&leaf_data, SHAPE);
+    let block = block_hash(0);
+
+    let prove_with_pre_images =
+        |pis_list: Vec<[F; LEAF_PI_LEN]>, outputs: &[WithdrawalOutput], pre_images: &[[F; 4]]| {
+            let proofs = pis_list
+                .into_iter()
+                .map(|pis| prove_fake_leaf(&leaf_data, &leaf_targets, pis))
+                .collect::<Vec<_>>();
+            let mut padded_outputs = outputs.to_vec();
+            padded_outputs.resize(targets.exit_slots.len(), WithdrawalOutput::default());
+            let mut pw = PartialWitness::new();
+            fill_private_batch_witness(&mut pw, &targets, &proofs, &padded_outputs, 0, pre_images)?;
+            let proof = data.prove(pw)?;
+            data.verify(proof.clone())?;
+            Ok::<_, anyhow::Error>(proof)
+        };
+
+    let pre_images = deterministic_dummy_nullifier_pre_images(4);
+    let colliding_pre_image = pre_images[1];
+    let colliding_digest = hash_dummy_nullifier_pre_image_native(colliding_pre_image);
+
+    // Dummy/dummy collision inside a batch with a real leaf must be rejected.
+    assert!(
+        prove_with_pre_images(
+            vec![
+                real_leaf_pis(0, 100, nullifier(0), block),
+                dummy_leaf_pis(0, nullifier(1)),
+                dummy_leaf_pis(0, nullifier(2)),
+            ],
+            &[output(0, 100)],
+            &[pre_images[0], colliding_pre_image, colliding_pre_image],
+        )
+        .is_err(),
+        "the circuit must reject two dummy slots emitting the same nullifier"
+    );
+
+    // Dummy/dummy collision inside an all-dummy batch must also be rejected.
+    assert!(
+        prove_with_pre_images(
+            vec![
+                dummy_leaf_pis(0, nullifier(0)),
+                dummy_leaf_pis(0, nullifier(1)),
+                dummy_leaf_pis(0, nullifier(2)),
+            ],
+            &[],
+            &[colliding_pre_image, colliding_pre_image, pre_images[2]],
+        )
+        .is_err(),
+        "the circuit must reject duplicate dummy nullifiers in an all-dummy batch"
+    );
+
+    // Dummy/real collision (dummy H(H(preimage)) equals a real leaf's nullifier) must be rejected.
+    assert!(
+        prove_with_pre_images(
+            vec![
+                real_leaf_pis(0, 100, colliding_digest, block),
+                dummy_leaf_pis(0, nullifier(1)),
+                dummy_leaf_pis(0, nullifier(2)),
+            ],
+            &[output(0, 100)],
+            &[pre_images[0], colliding_pre_image, pre_images[2]],
+        )
+        .is_err(),
+        "the circuit must reject a dummy slot emitting the same nullifier as a real slot"
+    );
+
+    // The exact same leaves succeed once every emitted nullifier is distinct.
+    assert!(
+        prove_with_pre_images(
+            vec![
+                real_leaf_pis(0, 100, colliding_digest, block),
+                dummy_leaf_pis(0, nullifier(1)),
+                dummy_leaf_pis(0, nullifier(2)),
+            ],
+            &[output(0, 100)],
+            &[pre_images[0], pre_images[2], pre_images[3]],
+        )
+        .is_ok(),
+        "distinct emitted nullifiers across real and dummy slots must prove"
+    );
+}
+
+#[test]
 #[ignore = "slow: builds and proves the maximum 64-leaf / 64-slot recursive circuit"]
 fn maximum_width_private_batch_fee_does_not_wrap() {
     const SHAPE: PrivateBatchShape = PrivateBatchShape::new(64, 64);

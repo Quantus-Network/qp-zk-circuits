@@ -103,9 +103,9 @@ exit slots without exposing or forwarding the segment input total.
 | `maskedInputTotal` | dummy-mask real leaf inputs before summing |
 | `∀ s ∈ out.exitSlots, inRange 32 s.amount` | `range_check(slot.amount, 32)` over the witnessed exit slots — `circuit_logic.rs` |
 | `privateBatchFeeOk`: `fee_bps ≤ 10000` and `outputExitTotal·10000 ≤ sum_in·(10000−fee_bps)` | one aggregate check per private segment over the prover-chosen exits; no totals are forwarded |
-| `realNullifiersDistinct` (pairwise-distinct real nullifiers, anti-replay) | `and(and(is_real_i, is_real_j), digest_eq(null_i, null_j)) = 0` loop over `i < j` — `circuit_logic.rs` ("Real-nullifier uniqueness") |
+| `emittedNullifiersDistinct` (pairwise-distinct emitted nullifiers across real and dummy slots) | `digest_eq(emitted_i, emitted_j) = 0` loop over `i < j` — `circuit_logic.rs` ("Emitted-nullifier uniqueness") |
 | `numExitSlots = out.exitSlots.length` | `num_exit_slots_t = constant(num_exit_slots)` — `circuit_logic.rs` |
-| **thm** `RPrivateBatch_settles_distinct_spends`: `outputExitTotal ≤ rawInputTotal (realLeaves)` ∧ `(realNullifiers).Nodup` | the property the uniqueness constraint protects: settled value is backed by distinct spends |
+| **thm** `RPrivateBatch_nullifiers_nodup`, `RPrivateBatch_realNullifiersDistinct`, `RPrivateBatch_settles_distinct_spends` | all emitted nullifiers are `Nodup`; real nullifiers inherit distinctness and settled value is backed by distinct spends |
 | **thm** `RPrivateBatch_real_nullifier_mem`, `RPrivateBatch_exitSlots_length` | every real nullifier reaches the output; the exit region has exactly `numExitSlots` slots |
 | **thm** `RPrivateBatch_fee_conservation`, `RPrivateBatch_settlement_le_input` | the aggregate fee inequality and its unscaled corollary bound the settled output |
 | **thm** `maskedInputTotal_mul_feeDenominator_lt_modulus`, `slotsTotal_mul_feeDenominator_lt_modulus`, `privateBatchFeeRhs_lt_modulus` | scaled fee operands cannot wrap for ≤64 leaves / ≤64 slots with 32-bit amounts |
@@ -209,13 +209,14 @@ step is the Phase-4 preimage game, as for the other security theorems.
    `blockHash = 0` as the dummy sentinel (`sentinels_agree` is `Iff.rfl`), and
    `Rleaf` forces a dummy's `inputAmount` to zero, so the wrapper's input mask is
    defense in depth (`rawInputTotal_eq_maskedInputTotal_of_Rleaf`).
-8. **Real-nullifier uniqueness.** ~~Not modeled.~~ **Done.** `realNullifiersDistinct`
-   is a clause of `RPrivateBatch` (and `PrivateBatchCircuit`), mirroring the
-   circuit's pairwise `i < j` loop. `RPrivateBatch_settles_distinct_spends` is the
-   theorem the constraint exists for: the settled total is covered by the burns of
-   the real children, whose nullifiers are `Nodup`. Not enforced (and not claimed): a
-   *dummy* nullifier `DNull(u)` colliding with a real one — dummies never settle, so
-   the circuit exempts them.
+8. **Emitted-nullifier uniqueness.** ~~Not modeled.~~ **Done.** `emittedNullifiersDistinct`
+   (`out.nullifiers.Nodup`) is a clause of `RPrivateBatch` (and `PrivateBatchCircuit`),
+   mirroring the circuit's pairwise `i < j` loop over all emitted nullifiers (real and
+   dummy alike). `RPrivateBatch_nullifiers_nodup` exposes distinctness of all emitted
+   nullifiers (closing intra-segment dummy/dummy and dummy/real collisions, which matter
+   because the live pallet persists non-zero dummy-leaf nullifiers);
+   `RPrivateBatch_realNullifiersDistinct` and `RPrivateBatch_settles_distinct_spends`
+   derive real-nullifier distinctness and distinct-spend backing from it.
 5. ~~**`exit_account_1/2` are unconstrained at the leaf.**~~ **Moot.** The leaf no
    longer carries exit accounts; exit slots are private-batch witnesses bound only
    by `privateBatchFeeOk`, and the leaf layout gives a poisoned dummy template no

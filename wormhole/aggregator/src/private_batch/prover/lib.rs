@@ -448,11 +448,13 @@ impl PrivateBatchProver {
 /// - `asset_id` must match across ALL proofs (dummies included),
 /// - `block_hash` must match between non-dummy proofs (`block_hash == 0`
 ///   slots are exempt),
-/// - non-dummy nullifiers must be pairwise DISTINCT, mirroring the circuit's
-///   real-nullifier uniqueness constraint (dummy slots are exempt: the circuit
-///   replaces their nullifiers with hashes of fresh random preimages). Without
-///   this, replaying the same valid leaf proof twice passes per-proof
-///   verification and only fails inside the recursive proving run,
+/// - non-dummy input nullifiers must be pairwise DISTINCT, mirroring the
+///   circuit's emitted-nullifier uniqueness constraint (raw nullifiers on input
+///   dummy leaves are ignored here because the circuit replaces them with
+///   hashes of fresh random preimages and constrains the *emitted* nullifiers
+///   to be pairwise distinct). Without this, replaying the same valid leaf
+///   proof twice passes per-proof verification and only fails inside the
+///   recursive proving run,
 /// - at least one proof must be non-dummy: an all-dummy batch settles nothing,
 ///   so proving it only burns the proving window. The intentional all-dummy
 ///   padding template is built on the circuit-build path, which fills the
@@ -523,7 +525,7 @@ fn ensure_leaf_batch_compatible(proofs: &[ProofWithPublicInputs<F, C, D>]) -> Re
         if let Some(prev_idx) = seen_nullifiers.insert(meta.nullifier, idx) {
             bail!(
                 "leaf proof {} carries the same nullifier as proof {}; the private-batch \
-                 circuit enforces pairwise-distinct real nullifiers, so this batch (e.g. \
+                 circuit enforces pairwise-distinct emitted nullifiers, so this batch (e.g. \
                  the same leaf proof supplied twice) would only fail after the expensive \
                  recursive proving run",
                 idx,
@@ -846,9 +848,9 @@ mod tests {
         assert!(err.to_string().contains("same nullifier"), "got: {err}");
     }
 
-    /// Dummy slots are exempt from nullifier uniqueness: the circuit replaces
-    /// their nullifiers with hashes of fresh random preimages, so equal
-    /// nullifier fields in supplied dummy proofs never collide on-chain.
+    /// Raw nullifier fields on input dummy leaves are ignored by preflight:
+    /// the circuit replaces each dummy slot's nullifier with the hash of a
+    /// fresh random preimage and enforces uniqueness on the emitted nullifiers.
     #[test]
     fn duplicate_dummy_nullifiers_are_exempt() {
         let (leaf, targets) = build_fake_leaf_circuit();
