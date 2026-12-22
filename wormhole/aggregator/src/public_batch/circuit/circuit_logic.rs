@@ -45,6 +45,38 @@ pub struct PublicBatchCircuitTargets {
     pub private_batch_proofs: Vec<ProofWithPublicInputsTarget<D>>,
     /// Aggregator address (4 felts, 8 bytes/felt) for hash-derived accounts.
     pub aggregator_address: [Target; AGGREGATOR_ADDRESS_LEN],
+    /// Prover-witnessed reference header shared by all non-dummy inner proofs
+    /// (constrained to zero when every inner proof is dummy).
+    pub asset_id_ref: Target,
+    pub volume_fee_bps_ref: Target,
+    pub block_hash_ref: [Target; 4],
+    pub block_number_ref: Target,
+}
+
+impl PublicBatchCircuitTargets {
+    /// Allocate every non-proof witness target for the public-batch wrapper.
+    pub(crate) fn allocate(
+        builder: &mut impl GadgetBuilder<F, D>,
+        private_batch_proofs: Vec<ProofWithPublicInputsTarget<D>>,
+    ) -> Self {
+        let aggregator_address: [Target; AGGREGATOR_ADDRESS_LEN] = builder
+            .add_virtual_targets(AGGREGATOR_ADDRESS_LEN)
+            .try_into()
+            .unwrap();
+        let asset_id_ref = builder.add_virtual_target();
+        let volume_fee_bps_ref = builder.add_virtual_target();
+        let block_hash_ref: [Target; 4] = builder.add_virtual_targets(4).try_into().unwrap();
+        let block_number_ref = builder.add_virtual_target();
+
+        Self {
+            private_batch_proofs,
+            aggregator_address,
+            asset_id_ref,
+            volume_fee_bps_ref,
+            block_hash_ref,
+            block_number_ref,
+        }
+    }
 }
 
 pub struct PublicBatchCircuit {
@@ -95,15 +127,7 @@ impl PublicBatchCircuit {
             n_inner,
         )?;
 
-        let aggregator_address: [Target; AGGREGATOR_ADDRESS_LEN] = builder
-            .add_virtual_targets(AGGREGATOR_ADDRESS_LEN)
-            .try_into()
-            .unwrap();
-
-        let targets = PublicBatchCircuitTargets {
-            private_batch_proofs,
-            aggregator_address,
-        };
+        let targets = PublicBatchCircuitTargets::allocate(&mut builder, private_batch_proofs);
 
         // Build wrapper constraints and register public inputs.
         build_public_batch_constraints(&mut builder, &targets, n_inner, private_batch_shape);
@@ -151,7 +175,9 @@ impl PublicBatchCircuit {
 /// Dummy inner proofs (private-batch proofs over all-dummy leaves, identified by
 /// `block_hash == 0`) are supported so partial public batches can be padded:
 /// - dummies are exempt from asset/fee/block consistency,
-/// - reference header values come from the first non-dummy inner (prefix scan),
+/// - header reference values are prover-witnessed, constrained to match every
+///   non-dummy inner (`is_real * (field - ref) == 0`) and forced to zero when
+///   every inner proof is dummy (`all_dummy * ref == 0`),
 /// - dummy inners' exit slots and nullifiers are zeroed in the output, so the
 ///   on-chain verifier can skip them and a single dummy proof template can be
 ///   reused across slots without nullifier collisions.
@@ -178,7 +204,11 @@ pub(crate) fn build_public_batch_constraints(
     n_inner: usize,
     private_batch_shape: PrivateBatchShape,
 ) {
-    let one = builder.one();
+    assert!(
+        n_inner > 0,
+        "public batch requires at least one inner proof"
+    );
+
     let zero = builder.zero();
 
     let private_batch_pi_len = pbc::private_batch_pi_len(private_batch_shape);
@@ -232,37 +262,53 @@ pub(crate) fn build_public_batch_constraints(
     }
 
     // -------------------------------------------------------------------------
-    // Reference header values from the FIRST NON-DUMMY inner proof (prefix scan).
-    // An all-dummy public batch settles to zero references, which the on-chain
-    // verifier rejects (block hash 0 never resolves to a real block).
+    // Header consistency against prover-witnessed references.
+    // Every real inner proof must match the witnessed references via
+    // `is_real * (field - ref) == 0`. When every inner proof is dummy,
+    // `all_dummy * ref == 0` forces every reference field to zero so an
+    // all-dummy public batch preserves its zero header outputs.
     // -------------------------------------------------------------------------
-    let mut found_real = builder._false();
-    let mut block_ref = [zero, zero, zero, zero];
-    let mut block_number_ref = zero;
-    let mut asset_ref = zero;
-    let mut fee_ref = zero;
-    for i in 0..n_inner {
-        let is_real_i = is_real_flags[i];
-        let not_found_yet = builder.not(found_real);
-        let take_i = builder.and(is_real_i, not_found_yet);
+    let asset_ref = targets.asset_id_ref;
+    let fee_ref = targets.volume_fee_bps_ref;
+    let block_ref = targets.block_hash_ref;
+    let block_number_ref = targets.block_number_ref;
 
-        for j in 0..4 {
-            block_ref[j] = builder.select(take_i, block_hashes[i][j], block_ref[j]);
+    for (i, pis_i) in private_batch_pi_targets.iter().take(n_inner).enumerate() {
+        let is_real_i = is_real_flags[i].target;
+        let fields = [
+            (pis_i[pbc::PRIVATE_BATCH_ASSET_ID_OFFSET], asset_ref),
+            (pis_i[pbc::PRIVATE_BATCH_VOLUME_FEE_BPS_OFFSET], fee_ref),
+            (block_hashes[i][0], block_ref[0]),
+            (block_hashes[i][1], block_ref[1]),
+            (block_hashes[i][2], block_ref[2]),
+            (block_hashes[i][3], block_ref[3]),
+            (
+                pis_i[pbc::PRIVATE_BATCH_BLOCK_NUMBER_OFFSET],
+                block_number_ref,
+            ),
+        ];
+        for (value, reference) in fields {
+            let diff = builder.sub(value, reference);
+            let gated = builder.mul(is_real_i, diff);
+            builder.connect(gated, zero);
         }
-        let pis_i = private_batch_pi_targets[i];
-        block_number_ref = builder.select(
-            take_i,
-            pis_i[pbc::PRIVATE_BATCH_BLOCK_NUMBER_OFFSET],
-            block_number_ref,
-        );
-        asset_ref = builder.select(take_i, pis_i[pbc::PRIVATE_BATCH_ASSET_ID_OFFSET], asset_ref);
-        fee_ref = builder.select(
-            take_i,
-            pis_i[pbc::PRIVATE_BATCH_VOLUME_FEE_BPS_OFFSET],
-            fee_ref,
-        );
+    }
 
-        found_real = builder.or(found_real, is_real_i);
+    let mut all_dummy = is_dummy_flags[0];
+    for &is_dummy_i in &is_dummy_flags[1..] {
+        all_dummy = builder.and(all_dummy, is_dummy_i);
+    }
+    for reference in [
+        asset_ref,
+        fee_ref,
+        block_ref[0],
+        block_ref[1],
+        block_ref[2],
+        block_ref[3],
+        block_number_ref,
+    ] {
+        let gated = builder.mul(all_dummy.target, reference);
+        builder.connect(gated, zero);
     }
 
     // -------------------------------------------------------------------------
@@ -273,40 +319,18 @@ pub(crate) fn build_public_batch_constraints(
     // 1) Aggregator address (witness target, 4 felts, 8 bytes/felt)
     output_pis.extend_from_slice(&targets.aggregator_address);
 
-    // 2) Reference values (from first non-dummy inner)
+    // 2) Reference header values (shared by all real inners, zero if all-dummy)
     output_pis.push(asset_ref);
     output_pis.push(fee_ref);
-
-    // 3) Enforce asset/fee/block consistency across all non-dummy private-batch
-    //    proofs: `is_dummy_i OR matches_ref`.
-    //    block_number is not checked here: each inner private-batch proof already
-    //    binds block_hash and block_number together (via the leaf header parse), so
-    //    block_hash equality transitively pins the number.
-    for (i, pis_i) in private_batch_pi_targets.iter().take(n_inner).enumerate() {
-        let asset_matches = builder.is_equal(pis_i[pbc::PRIVATE_BATCH_ASSET_ID_OFFSET], asset_ref);
-        let asset_ok = builder.or(is_dummy_flags[i], asset_matches);
-        builder.connect(asset_ok.target, one);
-
-        let fee_matches =
-            builder.is_equal(pis_i[pbc::PRIVATE_BATCH_VOLUME_FEE_BPS_OFFSET], fee_ref);
-        let fee_ok = builder.or(is_dummy_flags[i], fee_matches);
-        builder.connect(fee_ok.target, one);
-
-        let block_matches = bytes_digest_eq(builder, block_hashes[i], block_ref);
-        let block_ok = builder.or(is_dummy_flags[i], block_matches);
-        builder.connect(block_ok.target, one);
-    }
-
-    // Output block reference + number
     output_pis.extend_from_slice(&block_ref);
     output_pis.push(block_number_ref);
 
-    // 4) Total exit slots across all private-batch proofs (structural constant;
+    // 3) Total exit slots across all private-batch proofs (structural constant;
     //    dummy inners contribute zeroed slots that the chain skips)
     let total_exit_slots = n_inner * private_batch_exit_slots_per_proof;
     output_pis.push(builder.constant(F::from_canonical_usize(total_exit_slots)));
 
-    // 5) Forward exit slots from all private-batch proofs, zeroing dummy inners'
+    // 4) Forward exit slots from all private-batch proofs, zeroing dummy inners'
     //    slots by multiplying with `is_real`. Genuine dummies already carry zero
     //    amounts, and this also masks unconstrained dummy exit accounts.
     let exit_slots_start = pbc::private_batch_exit_slots_start();
@@ -322,7 +346,7 @@ pub(crate) fn build_public_batch_constraints(
         }
     }
 
-    // 6) Forward nullifiers from all private-batch proofs, zeroing dummy inners'
+    // 5) Forward nullifiers from all private-batch proofs, zeroing dummy inners'
     //    nullifiers. This lets the chain skip them (no storage bloat) and lets a
     //    single dummy proof template fill several slots without collisions. Real
     //    nullifiers are hash outputs and are never zero.

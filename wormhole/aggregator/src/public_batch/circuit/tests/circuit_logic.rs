@@ -8,11 +8,11 @@ use qp_wormhole_inputs::{
     INPUT_AMOUNT_INDEX, NULLIFIER_START_INDEX, PUBLIC_INPUTS_FELTS_LEN as LEAF_PI_LEN,
 };
 
-use super::super::constants::AGGREGATOR_ADDRESS_LEN;
 use crate::private_batch::circuit::circuit_logic::{
     PrivateBatchCircuit, PrivateBatchCircuitTargets,
 };
 use crate::private_batch::prover::witness::fill_private_batch_witness;
+use crate::public_batch::prover::witness::fill_public_batch_witness;
 use test_helpers::fake_leaf::{build_fake_leaf_circuit, prove_fake_leaf};
 
 const NUM_LEAVES: usize = 2; // 2 leaf proofs per private batch (fast)
@@ -171,12 +171,13 @@ fn public_batch_rejects_inner_proof_of_equal_length_different_shape() {
     };
     let prove = |data: &CircuitData<F, C, D>, targets: &PublicBatchCircuitTargets| {
         let mut pw = PartialWitness::new();
-        pw.set_proof_with_pis_target(&targets.private_batch_proofs[0], &inner)
-            .unwrap();
-        for (i, limb) in AGGREGATOR_ADDRESS.iter().enumerate() {
-            pw.set_target(targets.aggregator_address[i], F::from_canonical_u64(*limb))
-                .unwrap();
-        }
+        fill_public_batch_witness(
+            &mut pw,
+            targets,
+            std::slice::from_ref(&inner),
+            AGGREGATOR_ADDRESS.map(F::from_canonical_u64),
+        )
+        .unwrap();
         data.prove(pw)
     };
 
@@ -349,20 +350,60 @@ fn prove_public_batch(
     assert_eq!(private_batch_proofs.len(), N_INNER);
 
     let mut pw = PartialWitness::new();
+    fill_public_batch_witness(
+        &mut pw,
+        public_batch_targets,
+        &private_batch_proofs,
+        AGGREGATOR_ADDRESS.map(F::from_canonical_u64),
+    )?;
+
+    public_batch_data
+        .prove(pw)
+        .map_err(|e| anyhow::anyhow!("public_batch prove failed: {}", e))
+}
+
+/// Prove a public-batch proof with explicit prover-witnessed header references.
+fn prove_public_batch_with_refs(
+    public_batch_data: &CircuitData<F, C, D>,
+    public_batch_targets: &PublicBatchCircuitTargets,
+    private_batch_proofs: &[ProofWithPublicInputs<F, C, D>],
+    asset_id_ref: u64,
+    volume_fee_bps_ref: u64,
+    block_hash_ref: [u64; 4],
+    block_number_ref: u64,
+) -> Result<ProofWithPublicInputs<F, C, D>, anyhow::Error> {
+    let mut pw = PartialWitness::new();
     for (pt, proof) in public_batch_targets
         .private_batch_proofs
         .iter()
         .zip(private_batch_proofs.iter())
     {
-        pw.set_proof_with_pis_target(pt, proof).unwrap();
+        pw.set_proof_with_pis_target(pt, proof)?;
     }
     for (i, limb) in AGGREGATOR_ADDRESS.iter().enumerate() {
         pw.set_target(
             public_batch_targets.aggregator_address[i],
             F::from_canonical_u64(*limb),
-        )
-        .unwrap();
+        )?;
     }
+    pw.set_target(
+        public_batch_targets.asset_id_ref,
+        F::from_canonical_u64(asset_id_ref),
+    )?;
+    pw.set_target(
+        public_batch_targets.volume_fee_bps_ref,
+        F::from_canonical_u64(volume_fee_bps_ref),
+    )?;
+    for (i, limb) in block_hash_ref.iter().enumerate() {
+        pw.set_target(
+            public_batch_targets.block_hash_ref[i],
+            F::from_canonical_u64(*limb),
+        )?;
+    }
+    pw.set_target(
+        public_batch_targets.block_number_ref,
+        F::from_canonical_u64(block_number_ref),
+    )?;
 
     public_batch_data
         .prove(pw)
@@ -538,7 +579,7 @@ fn public_batch_with_dummy_padding() {
     let public_batch_proof = prove_public_batch(
         &public_batch_data,
         &public_batch_targets,
-        vec![real_batch.clone(), dummy_batch],
+        vec![real_batch.clone(), dummy_batch.clone()],
     )
     .expect("public batch with dummy padding must prove");
     public_batch_data
@@ -547,7 +588,7 @@ fn public_batch_with_dummy_padding() {
 
     let pis = &public_batch_proof.public_inputs;
 
-    // Header references come from the real (first non-dummy) inner
+    // Header references come from the real inner
     assert_eq!(pis[pbc::ASSET_ID_START].to_canonical_u64(), 0);
     assert_eq!(
         pis[pbc::VOLUME_FEE_BPS_START].to_canonical_u64(),
@@ -585,6 +626,189 @@ fn public_batch_with_dummy_padding() {
             .iter()
             .all(|f| f.to_canonical_u64() == 0),
         "dummy inner's nullifiers must be zeroed"
+    );
+
+    // Slot 0 = dummy padding, slot 1 = real batch
+    let swapped = prove_public_batch(
+        &public_batch_data,
+        &public_batch_targets,
+        vec![dummy_batch, real_batch.clone()],
+    )
+    .expect("public batch with leading dummy padding must prove");
+    public_batch_data
+        .verify(swapped.clone())
+        .expect("leading-dummy public-batch proof must verify");
+
+    let swapped_pis = &swapped.public_inputs;
+    assert_eq!(swapped_pis[pbc::ASSET_ID_START].to_canonical_u64(), 0);
+    assert_eq!(
+        swapped_pis[pbc::VOLUME_FEE_BPS_START].to_canonical_u64(),
+        TEST_VOLUME_FEE_BPS as u64
+    );
+    for j in 0..4 {
+        assert_eq!(
+            swapped_pis[pbc::BLOCK_HASH_START + j].to_canonical_u64(),
+            BLOCK_A[j]
+        );
+    }
+    assert_eq!(
+        swapped_pis[pbc::BLOCK_NUMBER_START].to_canonical_u64(),
+        BLOCK_NUMBER as u64
+    );
+    assert!(
+        exit_segment(swapped_pis, 0)
+            .iter()
+            .all(|f| f.to_canonical_u64() == 0),
+        "leading dummy inner's exit slots must be zeroed"
+    );
+    assert_eq!(
+        exit_segment(swapped_pis, 1),
+        inner_exit_region(&real_batch.public_inputs),
+        "trailing real inner's exit slots must be forwarded verbatim"
+    );
+    assert!(
+        nullifier_segment(swapped_pis, 0)
+            .iter()
+            .all(|f| f.to_canonical_u64() == 0),
+        "leading dummy inner's nullifiers must be zeroed"
+    );
+    assert_eq!(
+        nullifier_segment(swapped_pis, 1),
+        inner_nullifier_region(&real_batch.public_inputs),
+        "trailing real inner's nullifiers must be forwarded verbatim"
+    );
+}
+
+/// An all-dummy public batch forces every witnessed header reference to zero
+/// and preserves the all-zero public outputs; attempting to witness any
+/// non-zero reference must fail proving.
+#[test]
+fn public_batch_all_dummy_forces_zero_references() {
+    let (leaf_data, leaf_targets) = build_fake_leaf_circuit();
+    let private_batch = build_private_batch(&leaf_data);
+
+    let dummy_leaf_pi = make_leaf_pi(0, [0; 4], [0; 4], 0);
+    let dummy_batch = prove_private_batch_batch(
+        &private_batch.0,
+        &private_batch.1,
+        vec![
+            prove_fake_leaf(&leaf_data, &leaf_targets, dummy_leaf_pi),
+            prove_fake_leaf(&leaf_data, &leaf_targets, dummy_leaf_pi),
+        ],
+        &[],
+        0,
+    );
+
+    let (public_batch_data, public_batch_targets) = build_public_batch(&private_batch.0);
+    let proofs = vec![dummy_batch.clone(), dummy_batch];
+
+    let proof = prove_public_batch(&public_batch_data, &public_batch_targets, proofs.clone())
+        .expect("all-dummy public batch with zero references must prove");
+    public_batch_data
+        .verify(proof.clone())
+        .expect("all-dummy public-batch proof must verify");
+
+    let pis = &proof.public_inputs;
+    assert_eq!(pis[pbc::ASSET_ID_START].to_canonical_u64(), 0);
+    assert_eq!(pis[pbc::VOLUME_FEE_BPS_START].to_canonical_u64(), 0);
+    for j in 0..4 {
+        assert_eq!(pis[pbc::BLOCK_HASH_START + j].to_canonical_u64(), 0);
+    }
+    assert_eq!(pis[pbc::BLOCK_NUMBER_START].to_canonical_u64(), 0);
+    for i in 0..N_INNER {
+        assert!(exit_segment(pis, i)
+            .iter()
+            .all(|f| f.to_canonical_u64() == 0));
+        assert!(nullifier_segment(pis, i)
+            .iter()
+            .all(|f| f.to_canonical_u64() == 0));
+    }
+
+    let bad_refs = [
+        (1, 0, [0; 4], 0),
+        (0, 1, [0; 4], 0),
+        (0, 0, [1, 0, 0, 0], 0),
+        (0, 0, [0; 4], 1),
+    ];
+    for (asset, fee, block_hash, block_number) in bad_refs {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prove_public_batch_with_refs(
+                &public_batch_data,
+                &public_batch_targets,
+                &proofs,
+                asset,
+                fee,
+                block_hash,
+                block_number,
+            )
+        }));
+        assert!(
+            res.is_err() || res.unwrap().is_err(),
+            "all-dummy public batch must reject non-zero witnessed reference ({asset}, {fee}, {block_hash:?}, {block_number})"
+        );
+    }
+}
+
+/// Real inner proofs must also agree on `block_number` and on the witnessed
+/// reference header.
+#[test]
+fn public_batch_enforces_block_number_and_witnessed_reference() {
+    let (leaf_data, leaf_targets) = build_fake_leaf_circuit();
+    let private_batch = build_private_batch(&leaf_data);
+    let (public_batch_data, public_batch_targets) = build_public_batch(&private_batch.0);
+
+    let make_inner_at_block_num = |block_number: u32, seed: u64| {
+        let leaves = (0..NUM_LEAVES)
+            .map(|i| {
+                let n = seed + i as u64;
+                prove_fake_leaf(
+                    &leaf_data,
+                    &leaf_targets,
+                    make_leaf_pi(
+                        100,
+                        [n + 101, n + 102, n + 103, n + 104],
+                        BLOCK_A,
+                        block_number,
+                    ),
+                )
+            })
+            .collect();
+        prove_private_batch_batch(
+            &private_batch.0,
+            &private_batch.1,
+            leaves,
+            &[],
+            TEST_VOLUME_FEE_BPS,
+        )
+    };
+
+    let inner_a = make_inner_at_block_num(BLOCK_NUMBER, 1_000);
+    let inner_diff_num = make_inner_at_block_num(BLOCK_NUMBER + 1, 2_000);
+    assert!(
+        prove_public_batch(
+            &public_batch_data,
+            &public_batch_targets,
+            vec![inner_a.clone(), inner_diff_num],
+        )
+        .is_err(),
+        "public-batch proving must reject mismatched block numbers"
+    );
+
+    let inner_b = make_inner_at_block_num(BLOCK_NUMBER, 3_000);
+    let wrong_ref = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prove_public_batch_with_refs(
+            &public_batch_data,
+            &public_batch_targets,
+            &[inner_a, inner_b],
+            0,
+            TEST_VOLUME_FEE_BPS as u64,
+            BLOCK_A,
+            (BLOCK_NUMBER + 99) as u64,
+        )
+    }));
+    assert!(
+        wrong_ref.is_err() || wrong_ref.unwrap().is_err(),
+        "public-batch proving must reject a witnessed reference that disagrees with real inners"
     );
 }
 
@@ -819,15 +1043,7 @@ fn check_public_batch_wrapper_trace(n_inner: usize, inner_shape: PrivateBatchSha
     for proof in &private_batch_proofs {
         tracing.verifier(&child, proof);
     }
-    let aggregator_address: [Target; AGGREGATOR_ADDRESS_LEN] = tracing
-        .inner
-        .add_virtual_targets(AGGREGATOR_ADDRESS_LEN)
-        .try_into()
-        .unwrap();
-    let targets = PublicBatchCircuitTargets {
-        private_batch_proofs,
-        aggregator_address,
-    };
+    let targets = PublicBatchCircuitTargets::allocate(&mut tracing, private_batch_proofs);
     super::build_public_batch_constraints(&mut tracing, &targets, n_inner, inner_shape);
 
     let mut named = Vec::new();
@@ -837,6 +1053,19 @@ fn check_public_batch_wrapper_trace(n_inner: usize, inner_shape: PrivateBatchSha
     named.push((
         "aggregator_address".to_string(),
         targets.aggregator_address.to_vec(),
+    ));
+    named.push(("asset_id_ref".to_string(), vec![targets.asset_id_ref]));
+    named.push((
+        "volume_fee_bps_ref".to_string(),
+        vec![targets.volume_fee_bps_ref],
+    ));
+    named.push((
+        "block_hash_ref".to_string(),
+        targets.block_hash_ref.to_vec(),
+    ));
+    named.push((
+        "block_number_ref".to_string(),
+        vec![targets.block_number_ref],
     ));
     let name = format!("public_batch_wrapper_n{n_inner}");
     let trace = tracing.trace(&name, named);
