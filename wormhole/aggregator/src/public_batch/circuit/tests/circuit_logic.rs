@@ -812,6 +812,83 @@ fn public_batch_enforces_block_number_and_witnessed_reference() {
     );
 }
 
+/// Dummy inner exit amounts are already forced to zero by the all-dummy
+/// private-batch circuit (forwarded verbatim here), while unconstrained dummy
+/// exit accounts remain masked to zero by `is_real`.
+#[test]
+fn public_batch_masks_dummy_exit_account_with_verbatim_amount() {
+    let (leaf_data, leaf_targets) = build_fake_leaf_circuit();
+    let private_batch = build_private_batch(&leaf_data);
+
+    let real_batch = prove_inner(
+        &leaf_data,
+        &leaf_targets,
+        &private_batch,
+        0,
+        1_000,
+        BLOCK_A,
+        1_000,
+        &[output(1, 1_500)],
+        TEST_VOLUME_FEE_BPS,
+    );
+
+    let dummy_leaf_pi = make_leaf_pi(0, [0; 4], [0; 4], 0);
+    let dummy_leaves = vec![
+        prove_fake_leaf(&leaf_data, &leaf_targets, dummy_leaf_pi),
+        prove_fake_leaf(&leaf_data, &leaf_targets, dummy_leaf_pi),
+    ];
+
+    // All-dummy private batch with non-zero exit_account and zero amount is valid
+    // at layer 0, so the public batch must still mask its exit_account to zero.
+    let poisoned_account_output = WithdrawalOutput {
+        exit_account: BytesDigest::try_from([0x99; 32]).unwrap(),
+        amount: 0,
+    };
+    let dummy_with_nonzero_account = prove_private_batch_batch(
+        &private_batch.0,
+        &private_batch.1,
+        dummy_leaves,
+        &[poisoned_account_output],
+        0,
+    );
+    let dummy_exits = inner_exit_region(&dummy_with_nonzero_account.public_inputs);
+    assert_eq!(
+        dummy_exits[0].to_canonical_u64(),
+        0,
+        "all-dummy private batch must have zero exit amount"
+    );
+    assert!(
+        dummy_exits[1..pbc::PRIVATE_BATCH_EXIT_SLOT_LEN]
+            .iter()
+            .any(|f| f.to_canonical_u64() != 0),
+        "test precondition: dummy inner carries a non-zero exit_account"
+    );
+
+    let (public_batch_data, public_batch_targets) = build_public_batch(&private_batch.0);
+    let proof = prove_public_batch(
+        &public_batch_data,
+        &public_batch_targets,
+        vec![real_batch.clone(), dummy_with_nonzero_account],
+    )
+    .expect("public batch with dummy non-zero exit_account must prove");
+    public_batch_data
+        .verify(proof.clone())
+        .expect("public-batch proof must verify");
+
+    let pis = &proof.public_inputs;
+    assert_eq!(
+        exit_segment(pis, 0),
+        inner_exit_region(&real_batch.public_inputs),
+        "real inner's exit slots must be forwarded verbatim"
+    );
+    assert!(
+        exit_segment(pis, 1)
+            .iter()
+            .all(|f| f.to_canonical_u64() == 0),
+        "dummy inner's exit amount and masked exit_account must both be zero"
+    );
+}
+
 /// Negative test: if two private-batch proofs use different block hashes, public-batch proving must fail.
 #[test]
 fn public_batch_mismatched_blocks_fails() {
