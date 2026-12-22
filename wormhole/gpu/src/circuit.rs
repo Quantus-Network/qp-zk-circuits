@@ -16,28 +16,18 @@ use plonky2::plonk::config::PoseidonGoldilocksConfig as C;
 use plonky2::util::log2_ceil;
 use std::ops::Deref;
 use std::sync::{atomic::Ordering, Arc};
-
-#[cfg(feature = "constraint-export")]
 mod fri;
-#[cfg(feature = "constraint-export")]
 mod openings;
 mod oracle;
 mod permutation;
-#[cfg(feature = "constraint-export")]
 mod proof_tail;
-#[cfg(feature = "constraint-export")]
 mod prover;
-#[cfg(feature = "constraint-export")]
 mod quotient;
-#[cfg(feature = "constraint-export")]
 pub use fri::{FriBuffers, FriCommitment, FriFold, FriRoundBuffers};
-#[cfg(feature = "constraint-export")]
 pub use openings::{FriInput, OpeningBuffers, ResidentOpeningSet};
 pub use oracle::PolynomialCommitment;
 pub use permutation::{PermutationBuffers, PermutationCommitment};
-#[cfg(feature = "constraint-export")]
 pub use proof_tail::{ProofTailBuffers, ResidentQueryRounds};
-#[cfg(feature = "constraint-export")]
 pub use quotient::{QuotientBuffers, QuotientCommitment};
 
 /// Resource limits, not protocol parameters. Column batches are further bounded
@@ -82,11 +72,8 @@ struct CircuitLayout {
     quotient_step: usize,
     columns_per_batch: usize,
     batch_columns: Vec<usize>,
-    #[cfg(feature = "constraint-export")]
     openings: openings::OpeningLayout,
-    #[cfg(feature = "constraint-export")]
     fri: fri::FriLayout,
-    #[cfg(feature = "constraint-export")]
     proof_tail: proof_tail::ProofTailLayout,
 }
 
@@ -147,14 +134,11 @@ impl CircuitLayout {
             "fixed oracle does not match circuit metadata"
         );
         validate_fixed_commitment(oracle, degree, lde_rows)?;
-        #[cfg(feature = "constraint-export")]
         let openings = openings::OpeningLayout::new(common)?;
-        #[cfg(feature = "constraint-export")]
         ensure!(
             common.fri_params.config == common.config.fri_config && !common.fri_params.leaf_hiding,
             "FRI parameters do not match circuit configuration"
         );
-        #[cfg(feature = "constraint-export")]
         let fri = fri::FriLayout::new(
             degree,
             lde_rows,
@@ -164,7 +148,6 @@ impl CircuitLayout {
         )?;
         let columns_per_batch =
             column_capacity(lde_rows, width, limit, options.max_columns_per_batch)?;
-        #[cfg(feature = "constraint-export")]
         let proof_tail = proof_tail::ProofTailLayout::new(
             common,
             lde_rows,
@@ -179,11 +162,8 @@ impl CircuitLayout {
             quotient_step,
             columns_per_batch,
             batch_columns: batches(width, columns_per_batch),
-            #[cfg(feature = "constraint-export")]
             openings,
-            #[cfg(feature = "constraint-export")]
             fri,
-            #[cfg(feature = "constraint-export")]
             proof_tail,
         })
     }
@@ -249,15 +229,11 @@ pub struct PreparedCircuit<'a> {
     forward: FftPlan,
     commitment: CommitmentPlan,
     fixed: FixedCommitment,
-    wire_workspace_fields: Vec<usize>,
+    wire_workspace_field_counts: Vec<usize>,
     permutation: permutation::PreparedPermutation,
-    #[cfg(feature = "constraint-export")]
     quotient: quotient::PreparedQuotient,
-    #[cfg(feature = "constraint-export")]
     openings: openings::PreparedOpenings,
-    #[cfg(feature = "constraint-export")]
     fri: fri::PreparedFri,
-    #[cfg(feature = "constraint-export")]
     proof_tail: proof_tail::PreparedProofTail,
 }
 
@@ -316,13 +292,9 @@ impl<'a> PreparedCircuit<'a> {
         let preparation = HostOperation::new("shared_kernels_preparation");
         let poseidon = Arc::new(PoseidonKernels::prepare(context)?);
         let fft = Arc::new(FftKernels::prepare(context)?);
-        #[cfg(feature = "constraint-export")]
         let extension = Arc::new(crate::ExtensionKernels::prepare(context)?);
-        #[cfg(feature = "constraint-export")]
         let fri_kernels = Arc::new(crate::FriKernels::prepare(context)?);
-        #[cfg(feature = "constraint-export")]
         let pow = Arc::new(crate::PowKernels::prepare(context, poseidon.clone())?);
-        #[cfg(feature = "constraint-export")]
         let queries = Arc::new(crate::MerkleQueryKernels::prepare(context)?);
         let gather = PreparedKernel::prepare(
             context,
@@ -344,7 +316,7 @@ impl<'a> PreparedCircuit<'a> {
             "witness wire gathering",
         )?;
         drop(preparation);
-        let preparation = HostOperation::new("fft_tables_preparation");
+        let preparation = HostOperation::new("fft_and_commitment_preparation");
         let inverse = FftPlan::prepare_inverse(context, Arc::clone(&fft), degree, F::ONE)?;
         let forward =
             FftPlan::prepare_coset(context, Arc::clone(&fft), degree, rows, F::coset_shift())?;
@@ -389,7 +361,6 @@ impl<'a> PreparedCircuit<'a> {
             Arc::clone(&poseidon),
         )?;
         drop(preparation);
-        #[cfg(feature = "constraint-export")]
         let quotient = {
             let _preparation = HostOperation::new("quotient_preparation");
             quotient::PreparedQuotient::prepare(
@@ -401,12 +372,10 @@ impl<'a> PreparedCircuit<'a> {
                 fft.clone(),
             )?
         };
-        #[cfg(feature = "constraint-export")]
         let openings = {
             let _preparation = HostOperation::new("openings_preparation");
             openings::PreparedOpenings::prepare(context, common, &layout, options, extension)?
         };
-        #[cfg(feature = "constraint-export")]
         let fri = {
             let _preparation = HostOperation::new("fri_preparation");
             fri::PreparedFri::prepare(
@@ -419,18 +388,21 @@ impl<'a> PreparedCircuit<'a> {
                 fft,
             )?
         };
-        #[cfg(feature = "constraint-export")]
         let proof_tail = {
             let _preparation = HostOperation::new("proof_tail_preparation");
             proof_tail::PreparedProofTail::prepare(
                 context, circuit, &layout, options, pow, queries,
             )?
         };
-        let mut wire_workspace_fields = vec![representatives.len()];
+        let mut wire_workspace_field_counts = vec![representatives.len()];
         for &columns in &layout.batch_columns {
-            wire_workspace_fields.extend([degree * columns, degree * columns, rows * columns]);
+            wire_workspace_field_counts.extend([
+                degree * columns,
+                degree * columns,
+                rows * columns,
+            ]);
         }
-        wire_workspace_fields.extend(commitment.workspace_field_counts());
+        wire_workspace_field_counts.extend(commitment.workspace_field_counts());
         Ok(Self {
             circuit: source,
             layout,
@@ -440,15 +412,11 @@ impl<'a> PreparedCircuit<'a> {
             forward,
             commitment,
             fixed,
-            wire_workspace_fields,
+            wire_workspace_field_counts,
             permutation,
-            #[cfg(feature = "constraint-export")]
             quotient,
-            #[cfg(feature = "constraint-export")]
             openings,
-            #[cfg(feature = "constraint-export")]
             fri,
-            #[cfg(feature = "constraint-export")]
             proof_tail,
         })
     }
@@ -476,13 +444,11 @@ impl<'a> PreparedCircuit<'a> {
     /// One u64 per partition slot, including virtual targets. Representatives
     /// may live in virtual slots, so uploading only wire slots is insufficient.
     pub fn witness_upload_bytes(&self) -> u64 {
-        self.wire_workspace_fields[0] as u64 * 8
+        self.wire_workspace_field_counts[0] as u64 * 8
     }
     pub fn fixed_commitment(&self) -> &FixedCommitment {
         &self.fixed
     }
-
-    #[cfg(feature = "constraint-export")]
     pub fn quotient_plan(&self) -> &crate::QuotientPlan {
         &self.quotient.evaluation
     }
@@ -490,7 +456,7 @@ impl<'a> PreparedCircuit<'a> {
     /// Append these counts to the shared per-proof allocation plan. Other
     /// stages append their own counts and use the same ProofWorkspace/encoder.
     pub fn wire_workspace_field_counts(&self) -> &[usize] {
-        &self.wire_workspace_fields
+        &self.wire_workspace_field_counts
     }
 
     /// View the wire-stage allocation range, starting at first_buffer in the
@@ -501,7 +467,7 @@ impl<'a> PreparedCircuit<'a> {
         first_buffer: usize,
     ) -> Result<WireBuffers<'_, 'a>> {
         let buffers = self
-            .wire_workspace_fields
+            .wire_workspace_field_counts
             .iter()
             .enumerate()
             .map(|(index, &len)| {
@@ -525,7 +491,7 @@ impl<'a> PreparedCircuit<'a> {
         let scratch = 1 + 3 * self.layout.batch_columns.len();
         Ok(WireBuffers {
             prepared: self,
-            representatives: buffers[0].clone(),
+            witness_values: buffers[0].clone(),
             wires,
             coefficients,
             evaluations,
@@ -638,7 +604,7 @@ fn prepare_fixed_commitment(
 /// These views pin allocations and are overwritten on workspace reuse.
 pub struct WireBuffers<'c, 'a> {
     prepared: &'c PreparedCircuit<'a>,
-    representatives: DeviceFieldSlice,
+    witness_values: DeviceFieldSlice,
     wires: Vec<DeviceFieldSlice>,
     coefficients: Vec<DeviceFieldSlice>,
     evaluations: Vec<DeviceFieldSlice>,
@@ -732,7 +698,7 @@ impl WireBuffers<'_, '_> {
         let cap = prepared.commitment.cap(&self.tree)?;
         match dense_values {
             Some((values, assigned_flags)) => encoder.upload_iter(
-                &self.representatives,
+                &self.witness_values,
                 values.iter().zip(assigned_flags).map(|(value, assigned)| {
                     // Generation has finished; the witness is exclusively owned here.
                     if assigned.load(Ordering::Relaxed) != 0 {
@@ -743,7 +709,7 @@ impl WireBuffers<'_, '_> {
                 }),
             )?,
             None => encoder.upload_iter(
-                &self.representatives,
+                &self.witness_values,
                 partition
                     .values
                     .into_iter()
@@ -756,7 +722,7 @@ impl WireBuffers<'_, '_> {
                 &[
                     FieldBinding::ReadWrite(&self.wires[batch]),
                     FieldBinding::Read((&prepared.wire_maps[batch]).into()),
-                    FieldBinding::Read((&self.representatives).into()),
+                    FieldBinding::Read((&self.witness_values).into()),
                 ],
                 "witness wire gathering",
             )?;
