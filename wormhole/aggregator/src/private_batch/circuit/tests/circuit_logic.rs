@@ -787,7 +787,12 @@ fn build_malicious_leaf_circuit() -> (CircuitData<F, C, D>, Vec<Target>) {
         .map(|_| builder.add_virtual_target())
         .collect();
 
-    // NO constraints! Attacker can set any values.
+    // NO constraints on public inputs — attacker can set any values.
+    // Match `build_fake_leaf_circuit`'s gate set / quotient degree on an unused
+    // constant so the test exercises cryptographic verifier-key binding rather
+    // than failing on proof shape mismatch.
+    let unused = builder.zero();
+    builder.range_check(unused, 32);
 
     let targets = pis.clone();
     builder.register_public_inputs(&pis);
