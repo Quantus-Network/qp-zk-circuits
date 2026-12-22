@@ -74,14 +74,14 @@ hermetic. Toolchain is pinned in `lean-toolchain` (Lean `v4.30`).
 | `WA s = H(H(salt_wh ‖ s))` (`RandomOracle.WA`) | C2 | `UnspendableAccount::from_secret` / `::circuit` — `wormhole/circuit/src/unspendable_account.rs` (salt `UNSPENDABLE_SALT = "wormhole"`) |
 | `Null s c = H(H(salt_null ‖ s ‖ c))` (`RandomOracle.Null`) | C1 | `Nullifier::from_preimage` — `nullifier.rs` (salt `NULLIFIER_SALT = "~nullif~"`); in-circuit in `connect_shared_targets` — `circuit.rs:282–304` |
 | `LeafPublic.inputAmount` is the final intermediate PI | aggregate-fee interface | leaf PI registration / parser (`INPUT_AMOUNT_INDEX = 10`); consumed only by private batch, not forwarded |
-| `leafHash` preimage order `to_account ‖ tc ‖ asset_id ‖ input` | C3 | `ZkLeaf::collect_for_hash` — `zk_merkle_proof.rs:101–112,419–422` |
-| `nodeHash` 4-ary `H(c0‖c1‖c2‖c3)` | C3 | `zk_merkle_proof.rs:518–524` |
-| `computeRoot` / `stepUp` position insert | C3 | Merkle walk + position `select` — `zk_merkle_proof.rs:433–536` |
-| `depth ≤ maxDepth`, `pos < 4` | C3 | `enforce_target_less_than_const`, `range_check(position, 2)` — `zk_merkle_proof.rs:425–426,441–442` |
-| `inRange 32 …` (transfer_count ×2, asset_id, input) | C3/interface | `ZkLeaf::collect_32_bit_targets` + `range_check(_,32)` |
+| `leafHash` preimage order `to_account ‖ tc ‖ asset_id ‖ input` | C3 | `ZkLeafTargets::collect_for_hash` — `zk_merkle_proof.rs` |
+| `nodeHash` 4-ary `H(c0‖c1‖c2‖c3)` | C3 | `ZkMerkleProofData::compute_root` — `zk_merkle_proof.rs` |
+| `computeRoot` / `stepUp` child membership | C3 | `children[pos_lo + 2 * pos_hi] == current_hash` binary `select` tree — `zk_merkle_proof.rs` |
+| `depth ≤ maxDepth`, `pos < 4` | C3 | monotonic boolean `active[0..MAX_DEPTH]`, 2-bit boolean `pos_bits` — `zk_merkle_proof.rs` |
+| `inRange 32 …` (transfer_count ×2, asset_id, input) | C3/interface | `ZkLeafTargets::collect_32_bit_targets` + `range_check(_,32)` |
 | `inRange 32 block_number` | C4 | `range_check(_, 32)` — `block_header/mod.rs:71–73` |
 | `headerPreimage` order | C4 | `HeaderTargets::collect_to_vec` — `block_header/header.rs:63–75` |
-| root binding `zkTreeRoot = rootHash` | C4 | `connect_shared_targets` — `circuit.rs:331–338` |
+| root binding `zkTreeRoot = rootHash` | C4 | `connect` in `connect_shared_targets` + `conditional_root_binding` — `circuit.rs`, `zk_merkle_proof.rs` |
 | dummy gating `¬isDummy → {C1, C4, root}` | §4 | `is_not_dummy` multiply-by-flag — `circuit.rs`, `zk_merkle_proof.rs` |
 | `isDummy = blockHash=0` | §4 | `is_dummy = block_hash == 0` — `circuit.rs` |
 | `isDummy → inputAmount = 0` | §4 | `is_dummy * input_amount == 0` — `circuit.rs` |
