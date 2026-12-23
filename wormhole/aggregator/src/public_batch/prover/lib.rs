@@ -508,13 +508,14 @@ pub(crate) fn preflight_private_batch_proofs(
 fn ensure_private_batch_compatible(proofs: &[ProofWithPublicInputs<F, C, D>]) -> Result<()> {
     use crate::public_batch::circuit::constants::{
         PRIVATE_BATCH_ASSET_ID_OFFSET, PRIVATE_BATCH_BLOCK_HASH_OFFSET,
-        PRIVATE_BATCH_VOLUME_FEE_BPS_OFFSET,
+        PRIVATE_BATCH_BLOCK_NUMBER_OFFSET, PRIVATE_BATCH_VOLUME_FEE_BPS_OFFSET,
     };
 
     struct InnerMeta {
         asset_id: u64,
         volume_fee_bps: u64,
         block_hash: [u64; 4],
+        block_number: u64,
     }
     // PI lengths were validated by the caller.
     let metas: Vec<InnerMeta> = proofs
@@ -526,6 +527,7 @@ fn ensure_private_batch_compatible(proofs: &[ProofWithPublicInputs<F, C, D>]) ->
             block_hash: core::array::from_fn(|i| {
                 proof.public_inputs[PRIVATE_BATCH_BLOCK_HASH_OFFSET + i].to_canonical_u64()
             }),
+            block_number: proof.public_inputs[PRIVATE_BATCH_BLOCK_NUMBER_OFFSET].to_canonical_u64(),
         })
         .collect();
 
@@ -543,6 +545,16 @@ fn ensure_private_batch_compatible(proofs: &[ProofWithPublicInputs<F, C, D>]) ->
                          all non-dummy proofs in a public batch must share one block hash",
                         idx,
                         ref_idx
+                    );
+                }
+                if meta.block_number != reference.block_number {
+                    bail!(
+                        "private-batch proof {} has block_number={}, but proof {} has block_number={}; \
+                         all non-dummy proofs in a public batch must share one block number",
+                        idx,
+                        meta.block_number,
+                        ref_idx,
+                        reference.block_number
                     );
                 }
                 if meta.asset_id != reference.asset_id {

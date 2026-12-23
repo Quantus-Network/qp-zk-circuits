@@ -6,16 +6,18 @@
 //! this crate-private helper runs.
 
 use anyhow::{bail, Result};
+use plonky2::field::types::Field;
+#[cfg(feature = "gpu")]
+use plonky2::iop::target::Target;
 use plonky2::iop::witness::WitnessWrite;
 use plonky2::plonk::proof::ProofWithPublicInputs;
-#[cfg(feature = "gpu")]
-use plonky2::{field::types::Field, iop::target::Target};
 
 use zk_circuits_common::circuit::{C, D, F};
 use zk_circuits_common::utils::Digest;
 
 use crate::common::utils::ensure_proof_shape_matches_targets;
 use crate::public_batch::circuit::circuit_logic::PublicBatchCircuitTargets;
+use crate::public_batch::circuit::constants as pbc;
 
 /// Write private-batch proofs and the aggregator address through a witness writer.
 ///
@@ -48,6 +50,7 @@ where
         pw.set_target(*target, *value)?;
     }
 
+    let mut first_real: Option<&ProofWithPublicInputs<F, C, D>> = None;
     for (i, (proof_t, proof)) in targets
         .private_batch_proofs
         .iter()
@@ -60,7 +63,35 @@ where
         // witness writer or silently leave targets unset.
         ensure_proof_shape_matches_targets(proof_t, proof, i, "private-batch proof")?;
         pw.set_proof_with_pis_target(proof_t, proof)?;
+
+        if first_real.is_none() {
+            let block_hash = &proof.public_inputs
+                [pbc::PRIVATE_BATCH_BLOCK_HASH_OFFSET..pbc::PRIVATE_BATCH_BLOCK_HASH_OFFSET + 4];
+            if block_hash.iter().any(|limb| *limb != F::ZERO) {
+                first_real = Some(proof);
+            }
+        }
     }
+
+    let (asset_id_ref, volume_fee_bps_ref, block_hash_ref, block_number_ref) = match first_real {
+        Some(proof) => {
+            let pis = &proof.public_inputs;
+            (
+                pis[pbc::PRIVATE_BATCH_ASSET_ID_OFFSET],
+                pis[pbc::PRIVATE_BATCH_VOLUME_FEE_BPS_OFFSET],
+                core::array::from_fn(|j| pis[pbc::PRIVATE_BATCH_BLOCK_HASH_OFFSET + j]),
+                pis[pbc::PRIVATE_BATCH_BLOCK_NUMBER_OFFSET],
+            )
+        }
+        None => (F::ZERO, F::ZERO, [F::ZERO; 4], F::ZERO),
+    };
+
+    pw.set_target(targets.asset_id_ref, asset_id_ref)?;
+    pw.set_target(targets.volume_fee_bps_ref, volume_fee_bps_ref)?;
+    for (target, value) in targets.block_hash_ref.iter().zip(block_hash_ref.iter()) {
+        pw.set_target(*target, *value)?;
+    }
+    pw.set_target(targets.block_number_ref, block_number_ref)?;
 
     Ok(())
 }

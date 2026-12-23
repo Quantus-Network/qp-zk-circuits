@@ -225,6 +225,10 @@ mod tests {
         let targets = PublicBatchCircuitTargets {
             private_batch_proofs: Vec::new(),
             aggregator_address: [zero; 4],
+            asset_id_ref: zero,
+            volume_fee_bps_ref: zero,
+            block_hash_ref: [zero; 4],
+            block_number_ref: zero,
         };
         (Arc::new(builder.build::<C>()), targets)
     }
