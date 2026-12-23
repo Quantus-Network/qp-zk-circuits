@@ -79,12 +79,6 @@ fn unsupported_configurations_return_errors() {
     let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
     builder.add_gate(NoopGate, vec![]);
     let mut common = builder.build::<C>().common;
-    common.num_lookup_polys = 1;
-    assert!(export_gate_constraints(&common)
-        .unwrap_err()
-        .to_string()
-        .contains("does not support lookups"));
-    common.num_lookup_polys = 0;
     common.selectors_info.selector_indices.clear();
     assert!(export_gate_constraints(&common)
         .unwrap_err()

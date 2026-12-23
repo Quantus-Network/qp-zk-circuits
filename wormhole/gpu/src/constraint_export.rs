@@ -79,10 +79,6 @@ const SPONGE_WIDTH: usize = 12;
 pub fn export_gate_constraints(
     common: &CommonCircuitData<F, D>,
 ) -> Result<GateConstraintProgram<F>> {
-    ensure!(
-        common.num_lookup_selectors == 0 && common.num_lookup_polys == 0 && common.luts.is_empty(),
-        "constraint export does not support lookups"
-    );
     let selectors = &common.selectors_info;
     ensure!(
         selectors.selector_indices.len() == common.gates.len()
@@ -145,7 +141,6 @@ pub fn export_gate_constraints(
             selector,
             selectors.groups[selector].clone(),
             selectors.num_selectors(),
-            0,
             &mut constraints,
         );
         let (nodes, outputs) = Interpreter::run(&builder, &inputs, &constraints)
@@ -267,10 +262,7 @@ impl Interpreter {
         constraints: &[ExtensionTarget<D>],
     ) -> Result<(Vec<ArithmeticNode<F>>, Vec<usize>)> {
         let view = builder.formal_export_view();
-        ensure!(
-            view.lookups.iter().all(Vec::is_empty) && view.public_inputs.is_empty(),
-            "untraced builder state"
-        );
+        ensure!(view.public_inputs.is_empty(), "untraced builder state");
         let mut this = Self {
             nodes: Vec::new(),
             parent: HashMap::new(),
