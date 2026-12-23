@@ -203,12 +203,24 @@ fn u32_lt<F: RichField + Extendable<D>, const D: usize>(
     b.not(ge)
 }
 
+fn pack_le_bits<F: RichField + Extendable<D>, const D: usize>(
+    b: &mut impl GadgetBuilder<F, D>,
+    bits: &[BoolTarget],
+) -> Target {
+    let mut acc = b.zero();
+    for &bit in bits.iter().rev() {
+        let doubled = b.mul_const(F::TWO, acc);
+        acc = b.add(doubled, bit.target);
+    }
+    acc
+}
+
 /// Split a field element into 32-bit halves, enforcing the CANONICAL
 /// decomposition.
 ///
-/// `split_low_high(x, 32, 64)` alone admits two valid decompositions for
-/// values below `2^64 - p = 2^32 - 1`: the canonical one and `x + p`. The
-/// non-canonical representative always lands in the wraparound region
+/// `split_le(x, 64)` alone admits two valid decompositions for values below
+/// `2^64 - p = 2^32 - 1`: the canonical one and `x + p`. The non-canonical
+/// representative always lands in the wraparound region
 /// `hi == 2^32 - 1 && lo >= 1` (exactly the integers `>= p` expressible in
 /// 32-bit halves), so excluding that region makes the decomposition unique
 /// and comparisons built on it sound against malicious provers.
@@ -216,7 +228,9 @@ fn split_canonical_u32_halves<F: RichField + Extendable<D>, const D: usize>(
     b: &mut impl GadgetBuilder<F, D>,
     x: Target,
 ) -> (Target, Target) {
-    let (lo, hi) = b.split_low_high(x, 32, 64);
+    let bits = b.split_le(x, 64);
+    let lo = pack_le_bits(b, &bits[..32]);
+    let hi = pack_le_bits(b, &bits[32..]);
 
     let max_hi = b.constant(F::from_canonical_u64((1u64 << 32) - 1));
     let hi_is_max = b.is_equal(hi, max_hi);
