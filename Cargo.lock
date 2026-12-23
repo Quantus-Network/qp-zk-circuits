@@ -1073,7 +1073,8 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "plonky2_maybe_rayon"
 version = "1.0.0"
-source = "git+https://github.com/Quantus-Network/qp-plonky2?rev=dcdfa85633247e6e6b5ae1eb0e77d01e67f98143#dcdfa85633247e6e6b5ae1eb0e77d01e67f98143"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1e554181dc95243b8d9948ae7bae5759c7fb2502fed28f671f95ef38079406"
 dependencies = [
  "rayon",
 ]
@@ -1081,7 +1082,8 @@ dependencies = [
 [[package]]
 name = "plonky2_util"
 version = "1.0.0"
-source = "git+https://github.com/Quantus-Network/qp-plonky2?rev=dcdfa85633247e6e6b5ae1eb0e77d01e67f98143#dcdfa85633247e6e6b5ae1eb0e77d01e67f98143"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c32c137808ca984ab2458b612b7eb0462d853ee041a3136e83d54b96074c7610"
 
 [[package]]
 name = "pollster"
@@ -1207,8 +1209,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2"
-version = "1.6.0"
-source = "git+https://github.com/Quantus-Network/qp-plonky2?rev=dcdfa85633247e6e6b5ae1eb0e77d01e67f98143#dcdfa85633247e6e6b5ae1eb0e77d01e67f98143"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d85f45e824050343f8d353b67bea83be5bbb98ee6d2f2e9ab81b1ffb92ef290"
 dependencies = [
  "anyhow",
  "critical-section",
@@ -1231,8 +1234,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2-core"
-version = "1.6.0"
-source = "git+https://github.com/Quantus-Network/qp-plonky2?rev=dcdfa85633247e6e6b5ae1eb0e77d01e67f98143#dcdfa85633247e6e6b5ae1eb0e77d01e67f98143"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76cba58df886d86da55c125c3db5dafe565888d2fda07e3fc122a8155a76438b"
 dependencies = [
  "anyhow",
  "itertools 0.15.0",
@@ -1249,8 +1253,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2-field"
-version = "1.6.0"
-source = "git+https://github.com/Quantus-Network/qp-plonky2?rev=dcdfa85633247e6e6b5ae1eb0e77d01e67f98143#dcdfa85633247e6e6b5ae1eb0e77d01e67f98143"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32f2d4c68f6591a4933cb3114d7bfb43289c9ef47fff4c11e53c5809bcff7278"
 dependencies = [
  "anyhow",
  "itertools 0.15.0",
@@ -1265,8 +1270,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2-unroll"
-version = "1.6.0"
-source = "git+https://github.com/Quantus-Network/qp-plonky2?rev=dcdfa85633247e6e6b5ae1eb0e77d01e67f98143#dcdfa85633247e6e6b5ae1eb0e77d01e67f98143"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c0f218d55b2e1958042b43e48daeede54e6f474d623cb10647ed6f1a036cdce"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -1274,8 +1280,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2-verifier"
-version = "1.6.0"
-source = "git+https://github.com/Quantus-Network/qp-plonky2?rev=dcdfa85633247e6e6b5ae1eb0e77d01e67f98143#dcdfa85633247e6e6b5ae1eb0e77d01e67f98143"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec924eb89bb39e0c4ca8a7d9912fb18f422aafd3c79c7df157440c20f26b8133"
 dependencies = [
  "anyhow",
  "critical-section",

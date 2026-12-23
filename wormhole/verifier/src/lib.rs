@@ -132,9 +132,9 @@ pub struct WormholeVerifier {
 }
 
 // Keccak-256 commitments to the byte-exact canonical leaf artifacts produced by
-// `WormholeCircuit::new(wormhole_leaf_circuit_config())` with qp-plonky2
-// dcdfa856. The integration tests rebuild the circuit and fail if a deliberate
-// circuit or serialization change requires these commitments to be updated.
+// `WormholeCircuit::new(wormhole_leaf_circuit_config())` with qp-plonky2 2.0.0.
+// The integration tests rebuild the circuit and fail if a deliberate circuit or
+// serialization change requires these commitments to be updated.
 const CANONICAL_LEAF_VERIFIER_KECCAK256: [u8; 32] = [
     0x6a, 0xaf, 0xc7, 0x57, 0x90, 0x8a, 0x51, 0xd8, 0xce, 0xf7, 0x13, 0x20, 0x15, 0xb6, 0xf0, 0x8d,
     0xe6, 0xa2, 0x16, 0x90, 0xa0, 0xc0, 0x2f, 0x69, 0x4d, 0x23, 0x86, 0xaa, 0xa0, 0x8c, 0x01, 0xa2,
