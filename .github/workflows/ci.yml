@@ -151,7 +151,7 @@ jobs:
       # branch (Quantus-Network/qp-plonky2#126, #138, #160, #167, #170, #169, #171). Bump it together with any
       # change to the traced gadget-call order or the trace format; the readers fail closed on a
       # mismatch.
-      QP_PLONKY2_REF: 2f26d9c7fcbf0fd59d5efc32508a9782795a8286
+      QP_PLONKY2_REF: daedb4b82a434f92b81e4058677850be184a5407
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/ubuntu
