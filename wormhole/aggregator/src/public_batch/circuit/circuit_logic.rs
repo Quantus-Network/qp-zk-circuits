@@ -330,16 +330,19 @@ pub(crate) fn build_public_batch_constraints(
     let total_exit_slots = n_inner * private_batch_exit_slots_per_proof;
     output_pis.push(builder.constant(F::from_canonical_usize(total_exit_slots)));
 
-    // 4) Forward exit slots from all private-batch proofs, zeroing dummy inners'
-    //    slots by multiplying with `is_real`. Genuine dummies already carry zero
-    //    amounts, and this also masks unconstrained dummy exit accounts.
+    // 4) Forward exit slots from all private-batch proofs.
+    //    Each slot is [amount(1), exit_account(4)]. An all-dummy inner private
+    //    batch already constrains every exit amount to zero via its 32-bit
+    //    amount range checks and zero-input fee inequality, so amounts forward
+    //    verbatim. Dummy exit accounts are unconstrained inside the inner proof
+    //    and stay masked by `is_real`.
     let exit_slots_start = pbc::private_batch_exit_slots_start();
     for (i, pis_i) in private_batch_pi_targets.iter().take(n_inner).enumerate() {
         let is_real_i = is_real_flags[i].target;
         for slot_idx in 0..private_batch_exit_slots_per_proof {
             let slot_base = exit_slots_start + slot_idx * pbc::PRIVATE_BATCH_EXIT_SLOT_LEN;
-            // [amount(1), exit_account(4)]
-            for j in 0..pbc::PRIVATE_BATCH_EXIT_SLOT_LEN {
+            output_pis.push(pis_i[slot_base]);
+            for j in 1..pbc::PRIVATE_BATCH_EXIT_SLOT_LEN {
                 let forwarded = builder.mul(is_real_i, pis_i[slot_base + j]);
                 output_pis.push(forwarded);
             }
